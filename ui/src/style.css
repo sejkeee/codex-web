@@ -127,6 +127,9 @@ button:disabled, input:disabled { cursor: not-allowed; }
 .suggestions button:hover { border-color: #92b6a0; background: #f8fcf8; }
 .suggestions button svg { flex: none; transform: rotate(45deg); color: #7a9d85; }
 .messages { width: min(100%, 810px); margin: 0 auto; padding: 37px 32px 55px; }
+.show-earlier { display: flex; align-items: center; gap: 8px; margin: 0 auto 30px; padding: 8px 13px; border: 1px solid #d5dfd8; border-radius: 8px; background: #fff; color: #42644e; font-size: 12px; font-weight: 650; }
+.show-earlier:hover { border-color: #93b69e; background: #f7fbf8; }
+.show-earlier span { color: #708679; font-variant-numeric: tabular-nums; }
 .message { margin-bottom: 27px; }
 .message.userMessage { display: flex; justify-content: flex-end; }
 .user-text { width: fit-content; max-width: min(81%, 62ch); padding: 11px 15px; border-radius: 13px 13px 3px 13px; background: #e4eee6; color: #254637; }

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import {
@@ -53,7 +53,7 @@ let newChatPermission = 'full'
 
 const threads = ref([])
 const selected = ref('')
-const detail = ref(null)
+const detail = shallowRef(null)
 const models = ref([])
 const prompt = ref(typeof drafts.new === 'string' ? drafts.new : '')
 const cwd = ref(localStorage.getItem('codex-web-cwd') || '')
@@ -74,6 +74,7 @@ const query = ref('')
 const sidebar = ref(!matchMedia('(max-width: 760px)').matches)
 const conversation = ref(null)
 const followsBottom = ref(true)
+const visibleMessageCount = ref(80)
 const composer = ref(null)
 const composerHeight = ref(Math.max(54, Math.min(640, Number(localStorage.getItem('codex-web-composer-height')) || 54)))
 const fileInput = ref(null)
@@ -84,6 +85,8 @@ let resizeStart
 const ownedThreads = new Set()
 const activeTurns = new Map()
 const progressByThread = reactive(new Map())
+const expandedActivityGroups = reactive(new Set())
+const expandedActivities = reactive(new Set())
 const rateLimits = ref(null)
 const rateLimitsError = ref(false)
 const now = ref(Date.now())
@@ -154,10 +157,11 @@ watch(currentModel, () => {
   }
 })
 const savedItems = computed(() => (detail.value?.turns || []).flatMap(turn => turn.items || []))
-const shown = computed(() => [
-  ...savedItems.value,
-  ...live.value.filter(item => !savedItems.value.some(saved => saved.id === item.id)),
-])
+const shown = computed(() => {
+  const saved = savedItems.value
+  const savedIds = new Set(saved.map(item => item.id))
+  return [...saved, ...live.value.filter(item => !savedIds.has(item.id))]
+})
 const timeline = computed(() => {
   const result = []
   for (const item of shown.value) {
@@ -175,6 +179,16 @@ const timeline = computed(() => {
   }
   return result
 })
+const hiddenMessageCount = computed(() => Math.max(0, timeline.value.length - visibleMessageCount.value))
+const visibleTimeline = computed(() => timeline.value.slice(-visibleMessageCount.value))
+async function showEarlierMessages() {
+  const element = conversation.value
+  const oldHeight = element?.scrollHeight || 0
+  const oldTop = element?.scrollTop || 0
+  visibleMessageCount.value += 80
+  await nextTick()
+  if (element) element.scrollTop = oldTop + element.scrollHeight - oldHeight
+}
 const groups = computed(() => {
   const result = []
   const byPath = new Map()
@@ -260,6 +274,9 @@ async function refresh() {
 async function openThread(id) {
   const summary = threads.value.find(thread => thread.id === id)
   switchComposer(id, summary)
+  visibleMessageCount.value = 80
+  expandedActivityGroups.clear()
+  expandedActivities.clear()
   detail.value = summary ? { ...summary, turns: [] } : null
   live.value = []
   approvals.value = []
@@ -278,12 +295,15 @@ async function openThread(id) {
 }
 function newChat() {
   switchComposer('', null)
-  connectEvents('')
+  visibleMessageCount.value = 80
+  expandedActivityGroups.clear()
+  expandedActivities.clear()
   detail.value = null
   live.value = []
   approvals.value = []
   busy.value = false
   currentTurn.value = ''
+  if (events?.readyState === EventSource.OPEN) status.value = 'Подключено'
   writerConflict.value = false
   if (matchMedia('(max-width: 760px)').matches) sidebar.value = false
   nextTick(() => composer.value?.focus())
@@ -575,6 +595,10 @@ const activityOutput = item => {
   if (!value) return ''
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2)
 }
+function toggleExpanded(set, id, event) {
+  if (event.currentTarget.open) set.add(id)
+  else set.delete(id)
+}
 const breakpoint = matchMedia('(max-width: 760px)')
 const onBreakpoint = event => { sidebar.value = !event.matches }
 
@@ -662,10 +686,11 @@ onUnmounted(() => { events?.close(); clearInterval(clockTimer); clearInterval(ra
           </div>
         </div>
         <div v-else class="messages">
-          <div v-for="item in timeline" :key="item.id" class="message" :class="item.type">
+          <button v-if="hiddenMessageCount" class="show-earlier" type="button" @click="showEarlierMessages">Показать предыдущие сообщения <span>{{ hiddenMessageCount }}</span></button>
+          <div v-for="item in visibleTimeline" :key="item.id" class="message" :class="item.type">
             <template v-if="item.type === 'userMessage'"><div class="user-text markdown" v-html="render(itemText(item))"></div></template>
             <template v-else-if="item.type === 'agentMessage'"><div class="assistant-mark"><Command :size="16" :stroke-width="2.3" /></div><div class="assistant-content"><div class="message-author">Codex</div><div class="markdown" v-html="render(itemText(item))"></div></div></template>
-            <details v-else class="activity-group"><summary><Terminal :size="15" /><span>Действия Codex</span><span class="activity-count">{{ item.entries.length }}</span><ChevronDown :size="15" class="activity-chevron" /></summary><div class="activity-group-content"><details v-for="entry in item.entries" :key="entry.id" class="activity"><summary><Terminal v-if="entry.type === 'commandExecution'" :size="15" /><MessageSquare v-else :size="15" /><span class="activity-title">{{ itemLabel(entry) }}</span><span class="activity-description">{{ activitySummary(entry) }}</span><ChevronDown :size="15" class="activity-chevron" /></summary><div class="activity-body"><pre v-if="activityOutput(entry)">{{ activityOutput(entry) }}</pre><p v-else>Подробности недоступны</p></div></details></div></details>
+            <details v-else class="activity-group" @toggle="toggleExpanded(expandedActivityGroups, item.id, $event)"><summary><Terminal :size="15" /><span>Действия Codex</span><span class="activity-count">{{ item.entries.length }}</span><ChevronDown :size="15" class="activity-chevron" /></summary><div v-if="expandedActivityGroups.has(item.id)" class="activity-group-content"><details v-for="entry in item.entries" :key="entry.id" class="activity" @toggle="toggleExpanded(expandedActivities, entry.id, $event)"><summary><Terminal v-if="entry.type === 'commandExecution'" :size="15" /><MessageSquare v-else :size="15" /><span class="activity-title">{{ itemLabel(entry) }}</span><span class="activity-description">{{ activitySummary(entry) }}</span><ChevronDown :size="15" class="activity-chevron" /></summary><div v-if="expandedActivities.has(entry.id)" class="activity-body"><pre v-if="activityOutput(entry)">{{ activityOutput(entry) }}</pre><p v-else>Подробности недоступны</p></div></details></div></details>
           </div>
           <div v-if="busy" class="working" role="status" aria-live="off"><span class="working-pulse" aria-hidden="true"></span><div class="working-copy"><strong>{{ status === 'Переподключение' ? 'Переподключаемся к Codex' : 'Codex работает' }}</strong><span>В работе {{ durationLabel(workingSeconds) }}<template v-if="quietSeconds >= 15"> · Нет новых событий {{ durationLabel(quietSeconds) }}</template></span></div></div>
         </div>
