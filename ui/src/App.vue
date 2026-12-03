@@ -4,16 +4,21 @@ import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import {
   Archive, ArrowUp, Check, ChevronDown, CircleAlert, Command, Folder,
-  LoaderCircle, Menu, MessageSquare, PanelLeftClose, Paperclip, Plus, RefreshCw, Search, Square,
+  LoaderCircle, Menu, MessageSquare, PanelLeftClose, Paperclip, Plus, RefreshCw, Search, Shield, Square,
   Terminal, X,
 } from '@lucide/vue'
 
 const rpc = async (method, params = {}) => {
-  const response = await fetch('/api/rpc', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ method, params }),
-  })
+  let response
+  try {
+    response = await fetch('/api/rpc', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method, params }),
+    })
+  } catch {
+    throw new Error('Нет связи с локальным сервером Codex Web. Повторите действие через несколько секунд.')
+  }
   if (!response.ok) {
     const body = await response.text()
     let data
@@ -37,7 +42,14 @@ const readStoredMap = key => {
 }
 const drafts = readStoredMap('codex-web-drafts')
 const pendingSettings = readStoredMap('codex-web-pending-settings')
+const savedPermissions = readStoredMap('codex-web-permissions')
 const attachmentDrafts = new Map()
+const permissionModes = {
+  full: { approvalPolicy: 'never', sandbox: 'danger-full-access', sandboxPolicy: { type: 'dangerFullAccess' } },
+  workspace: { approvalPolicy: 'on-request', sandbox: 'workspace-write', sandboxPolicy: { type: 'workspaceWrite' } },
+  readOnly: { approvalPolicy: 'on-request', sandbox: 'read-only', sandboxPolicy: { type: 'readOnly' } },
+}
+let newChatPermission = 'full'
 
 const threads = ref([])
 const selected = ref('')
@@ -47,6 +59,7 @@ const prompt = ref(typeof drafts.new === 'string' ? drafts.new : '')
 const cwd = ref(localStorage.getItem('codex-web-cwd') || '')
 const model = ref(localStorage.getItem('codex-web-model') || '')
 const effort = ref(localStorage.getItem('codex-web-effort') || '')
+const permission = ref('full')
 const attachments = ref([])
 const status = ref('Подключение')
 const error = ref('')
@@ -92,6 +105,10 @@ watch(prompt, value => {
   if (value) drafts[key] = value
   else delete drafts[key]
   localStorage.setItem('codex-web-drafts', JSON.stringify(drafts))
+}, { flush: 'sync' })
+watch(selected, id => {
+  if (id) sessionStorage.setItem('codex-web-selected-thread', id)
+  else sessionStorage.removeItem('codex-web-selected-thread')
 }, { flush: 'sync' })
 watch(currentModel, () => {
   if (currentModel.value && effort.value && !supportedEfforts.value.includes(effort.value)) {
@@ -199,9 +216,11 @@ async function openThread(id) {
     syncThreadActivity(thread)
     scrollDown(true)
   } catch (cause) { if (selected.value === id) showError(cause) }
+  finally { if (selected.value === id) connectEvents(id) }
 }
 function newChat() {
   switchComposer('', null)
+  connectEvents('')
   detail.value = null
   live.value = []
   approvals.value = []
@@ -215,6 +234,8 @@ function loadSettings(thread) {
   const saved = selected.value ? pendingSettings[selected.value] : null
   model.value = saved && Object.hasOwn(saved, 'model') ? saved.model : selected.value ? thread?.model || '' : localStorage.getItem('codex-web-model') || ''
   effort.value = saved && Object.hasOwn(saved, 'effort') ? saved.effort : selected.value ? thread?.reasoningEffort || '' : localStorage.getItem('codex-web-effort') || ''
+  const mode = selected.value ? savedPermissions[selected.value] : newChatPermission
+  permission.value = Object.hasOwn(permissionModes, mode) ? mode : ''
 }
 function switchComposer(id, thread) {
   attachmentDrafts.set(selected.value || 'new', attachments.value)
@@ -248,7 +269,9 @@ async function uploadAttachment(attachment) {
   if (attachment.path) return attachment.path
   const body = new FormData()
   body.append('image', attachment.file)
-  const response = await fetch('/api/upload', { method: 'POST', body })
+  let response
+  try { response = await fetch('/api/upload', { method: 'POST', body }) }
+  catch { throw new Error('Нет связи с локальным сервером Codex Web. Повторите действие через несколько секунд.') }
   if (!response.ok) throw new Error((await response.text()).trim())
   attachment.path = (await response.json()).path
   return attachment.path
@@ -261,6 +284,7 @@ async function send() {
   const chosenCwd = cwd.value
   const chosenModel = model.value
   const chosenEffort = effort.value
+  const chosenPermission = permission.value
   const activeTurnId = currentTurn.value
   let id = selected.value
   let targetKey = id || 'new'
@@ -274,16 +298,20 @@ async function send() {
       const result = await rpc('thread/start', {
         cwd: chosenCwd || undefined,
         model: chosenModel || undefined,
-        approvalPolicy: 'never',
-        sandbox: 'danger-full-access',
+        approvalPolicy: permissionModes[chosenPermission].approvalPolicy,
+        sandbox: permissionModes[chosenPermission].sandbox,
       })
       id = result.thread.id
+      savedPermissions[id] = chosenPermission
+      localStorage.setItem('codex-web-permissions', JSON.stringify(savedPermissions))
+      newChatPermission = 'full'
       targetKey = id
       attachmentDrafts.delete('new')
       if (progressByThread.has('new')) { progressByThread.set(id, progressByThread.get('new')); progressByThread.delete('new') }
       if (!selected.value) {
         selected.value = id
         detail.value = { ...result.thread, turns: [] }
+        connectEvents(id)
       }
       ownedThreads.add(id)
       refresh()
@@ -307,6 +335,8 @@ async function send() {
         input,
         model: chosenModel || undefined,
         effort: chosenEffort || undefined,
+        approvalPolicy: permissionModes[chosenPermission]?.approvalPolicy,
+        sandboxPolicy: permissionModes[chosenPermission]?.sandboxPolicy,
       })
       delete pendingSettings[id]
       localStorage.setItem('codex-web-pending-settings', JSON.stringify(pendingSettings))
@@ -473,6 +503,12 @@ const saveEffort = () => {
   pendingSettings[selected.value] = { ...pendingSettings[selected.value], effort: effort.value }
   localStorage.setItem('codex-web-pending-settings', JSON.stringify(pendingSettings))
 }
+const savePermission = () => {
+  if (!Object.hasOwn(permissionModes, permission.value)) return
+  if (!selected.value) { newChatPermission = permission.value; return }
+  savedPermissions[selected.value] = permission.value
+  localStorage.setItem('codex-web-permissions', JSON.stringify(savedPermissions))
+}
 const itemLabel = item => ({ reasoning: 'Размышление', commandExecution: 'Команда', fileChange: 'Изменения файлов', webSearch: 'Поиск', mcpToolCall: 'Инструмент' })[item.type] || 'Действие'
 const activitySummary = item => item.command || item.title || item.path || item.query || (item.tool && `${item.server} / ${item.tool}`) || itemLabel(item)
 const activityOutput = item => {
@@ -483,9 +519,9 @@ const activityOutput = item => {
 const breakpoint = matchMedia('(max-width: 760px)')
 const onBreakpoint = event => { sidebar.value = !event.matches }
 
-onMounted(async () => {
-  clockTimer = setInterval(() => { now.value = Date.now() }, 1000)
-  events = new EventSource('/api/events')
+function connectEvents(threadId) {
+  events?.close()
+  events = new EventSource(threadId ? `/api/events?threadId=${encodeURIComponent(threadId)}` : '/api/events')
   events.onmessage = onEvent
   events.onopen = () => {
     status.value = 'Подключено'
@@ -497,9 +533,15 @@ onMounted(async () => {
     }
   }
   events.onerror = () => { status.value = 'Переподключение'; ownedThreads.clear() }
+}
+onMounted(async () => {
+  clockTimer = setInterval(() => { now.value = Date.now() }, 1000)
   window.addEventListener('keydown', keydown)
   breakpoint.addEventListener('change', onBreakpoint)
   await refresh()
+  const remembered = sessionStorage.getItem('codex-web-selected-thread')
+  if (remembered) await openThread(remembered)
+  else connectEvents('')
   try { models.value = (await rpc('model/list')).data || [] } catch { /* Optional model list. */ }
 })
 onUnmounted(() => { events?.close(); clearInterval(clockTimer); for (const images of attachmentDrafts.values()) for (const image of images) URL.revokeObjectURL(image.preview); clearAttachments(); clearTimeout(errorTimer); clearTimeout(archiveTimer); window.removeEventListener('keydown', keydown); breakpoint.removeEventListener('change', onBreakpoint) })
@@ -563,7 +605,14 @@ onUnmounted(() => { events?.close(); clearInterval(clockTimer); for (const image
         <div class="composer">
           <div v-if="attachments.length" class="attachment-list" aria-label="Прикреплённые изображения"><div v-for="attachment in attachments" :key="attachment.id" class="attachment"><img :src="attachment.preview" alt=""><span :title="attachment.path || attachment.name">{{ attachment.name }}</span><button type="button" :aria-label="`Убрать ${attachment.name}`" @click="removeAttachment(attachment.id)"><X :size="14" /></button></div></div>
           <textarea ref="composer" v-model="prompt" rows="2" aria-label="Сообщение Codex" placeholder="Опишите задачу для Codex" @keydown.enter.exact.prevent="send"></textarea>
-          <div class="composer-controls" :class="{ 'has-active-turn': busy && currentTurn }"><div class="composer-settings"><label class="model-control"><span class="sr-only">Модель</span><select v-model="model" aria-label="Модель" @change="saveModel"><option value="">Модель по умолчанию</option><option v-for="entry in models" :key="entry.id" :value="entry.id">{{ entry.displayName || entry.id }}</option></select><ChevronDown :size="13" /></label><label class="model-control effort-control"><span class="sr-only">Уровень рассуждения</span><select v-model="effort" aria-label="Уровень рассуждения" :disabled="!supportedEfforts.length" @change="saveEffort"><option value="">Уровень: авто</option><option v-for="level in supportedEfforts" :key="level" :value="level">{{ level }} · {{ effortLabels[level] || level }}</option></select><ChevronDown :size="13" /></label></div><div class="composer-actions"><input ref="fileInput" class="sr-only" type="file" accept="image/png,image/jpeg,image/webp" multiple tabindex="-1" @change="onFiles"><button class="attach-button" type="button" aria-label="Прикрепить изображения" title="Прикрепить изображения (PNG, JPEG, WebP)" :disabled="sending || !imageSupported" @click="fileInput?.click()"><Paperclip :size="18" /></button><button v-if="busy && currentTurn" class="send-button stop-button" type="button" aria-label="Остановить ответ" title="Остановить ответ" @click="stop"><Square :size="15" fill="currentColor" /></button><button v-if="sending" class="send-button" type="button" aria-label="Отправка" disabled><LoaderCircle :size="18" class="upload-spinner" /></button><button v-else class="send-button" type="button" aria-label="Отправить сообщение" title="Отправить сообщение" :disabled="!canSend || (busy && !currentTurn)" @click="send"><ArrowUp :size="18" :stroke-width="2.5" /></button></div></div>
+          <div class="composer-controls" :class="{ 'has-active-turn': busy && currentTurn }">
+            <div class="composer-settings">
+              <label class="model-control"><span class="sr-only">Модель</span><select v-model="model" aria-label="Модель" @change="saveModel"><option value="">Модель по умолчанию</option><option v-for="entry in models" :key="entry.id" :value="entry.id">{{ entry.displayName || entry.id }}</option></select><ChevronDown :size="13" /></label>
+              <label class="model-control effort-control"><span class="sr-only">Уровень рассуждения</span><select v-model="effort" aria-label="Уровень рассуждения" :disabled="!supportedEfforts.length" @change="saveEffort"><option value="">Уровень: авто</option><option v-for="level in supportedEfforts" :key="level" :value="level">{{ level }} · {{ effortLabels[level] || level }}</option></select><ChevronDown :size="13" /></label>
+              <label class="model-control permission-control" :title="selected ? 'Изменение прав применится к следующему сообщению' : 'Права нового чата'"><Shield :size="14" /><span class="sr-only">Права Codex</span><select v-model="permission" aria-label="Права Codex" @change="savePermission"><option v-if="selected && !permission" value="" disabled>Права чата</option><option value="full">Полный доступ</option><option value="workspace">Рабочая папка</option><option value="readOnly">Только чтение</option></select><ChevronDown :size="13" /></label>
+            </div>
+            <div class="composer-actions"><input ref="fileInput" class="sr-only" type="file" accept="image/png,image/jpeg,image/webp" multiple tabindex="-1" @change="onFiles"><button class="attach-button" type="button" aria-label="Прикрепить изображения" title="Прикрепить изображения (PNG, JPEG, WebP)" :disabled="sending || !imageSupported" @click="fileInput?.click()"><Paperclip :size="18" /></button><button v-if="busy && currentTurn" class="send-button stop-button" type="button" aria-label="Остановить ответ" title="Остановить ответ" @click="stop"><Square :size="15" fill="currentColor" /></button><button v-if="sending" class="send-button" type="button" aria-label="Отправка" disabled><LoaderCircle :size="18" class="upload-spinner" /></button><button v-else class="send-button" type="button" aria-label="Отправить сообщение" title="Отправить сообщение" :disabled="!canSend || (busy && !currentTurn)" @click="send"><ArrowUp :size="18" :stroke-width="2.5" /></button></div>
+          </div>
         </div>
         <p class="composer-hint">Enter — отправить · Shift+Enter — новая строка</p>
       </div>

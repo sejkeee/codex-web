@@ -170,7 +170,7 @@ button:disabled, input:disabled { cursor: not-allowed; }
 .attachment span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attachment button { display: grid; place-items: center; width: 24px; height: 24px; flex: none; border: 0; border-radius: 5px; background: transparent; color: #637a6b; }
 .attachment button:hover { background: #e5eee7; color: #294d36; }
-.composer textarea { display: block; width: 100%; min-height: 54px; max-height: 180px; padding: 2px 3px; border: 0; outline: 0; resize: vertical; background: transparent; color: var(--ink); font-size: 14px; line-height: 1.5; caret-color: var(--accent); }
+.composer textarea { display: block; width: 100%; min-height: 54px; max-height: min(60dvh, 640px); padding: 2px 3px 12px; border: 0; outline: 0; resize: vertical; overflow-y: auto; background: transparent; color: var(--ink); font-size: 14px; line-height: 1.5; caret-color: var(--accent); }
 .composer textarea::placeholder { color: #687970; opacity: 1; }
 .composer-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .composer-settings { display: flex; align-items: center; gap: 7px; min-width: 0; }
@@ -181,6 +181,8 @@ button:disabled, input:disabled { cursor: not-allowed; }
 .model-control select:disabled { color: #82948a; }
 .model-control svg { position: absolute; right: 7px; pointer-events: none; }
 .effort-control select { width: 165px; }
+.permission-control select { width: 130px; }
+.permission-control > svg:first-child { flex: none; }
 .composer-actions { display: flex; align-items: center; gap: 5px; flex: none; }
 .attach-button { display: grid; place-items: center; width: 40px; height: 40px; border: 0; border-radius: 8px; background: transparent; color: #567462; }
 .attach-button:hover:not(:disabled) { background: #e8f0e9; color: #29543c; }
@@ -223,6 +225,7 @@ button:disabled, input:disabled { cursor: not-allowed; }
   .model-control { flex: 1; }
   .model-control select, .effort-control select { width: 100%; min-width: 0; }
   .effort-control { flex: 0 0 105px; }
+  .permission-control { flex: 1 1 100%; }
   .composer-hint { font-size: 10px; }
   .composer textarea, .topbar-project-control input, .model-control select, .search-field input { font-size: 16px; }
   .approval { align-items: stretch; flex-direction: column; }

@@ -49,9 +49,23 @@ type bridge struct {
 	mu       sync.Mutex
 	next     atomic.Int64
 	pending  map[string]chan message
-	clients  map[chan []byte]struct{}
+	clients  map[chan streamEvent]struct{}
 	requests map[string]string
+	replays  map[string]*eventReplay
+	eventSeq int64
 }
+
+type streamEvent struct {
+	seq int64
+	raw []byte
+}
+
+type eventReplay struct {
+	events []streamEvent
+	size   int
+}
+
+const maxReplayBytes = 16 << 20
 
 func (b *bridge) send(v any) error {
 	data, e := json.Marshal(v)
@@ -87,12 +101,44 @@ func (b *bridge) call(ctx context.Context, method string, params any) (json.RawM
 		return nil, ctx.Err()
 	}
 }
-func (b *bridge) publish(raw []byte) {
+func (b *bridge) recordLocked(event streamEvent, m *message) {
+	if m == nil || (m.Method != "turn/started" && m.Method != "turn/completed" && m.Method != "item/started" && m.Method != "item/completed" && m.Method != "item/agentMessage/delta") {
+		return
+	}
+	var params struct {
+		ThreadID string `json:"threadId"`
+	}
+	if json.Unmarshal(m.Params, &params) != nil || params.ThreadID == "" {
+		return
+	}
+	if m.Method == "turn/completed" {
+		delete(b.replays, params.ThreadID)
+		return
+	}
+	if m.Method == "turn/started" {
+		b.replays[params.ThreadID] = &eventReplay{}
+	}
+	replay := b.replays[params.ThreadID]
+	if replay == nil || len(event.raw) > maxReplayBytes {
+		return
+	}
+	for replay.size+len(event.raw) > maxReplayBytes && len(replay.events) > 0 {
+		replay.size -= len(replay.events[0].raw)
+		replay.events[0] = streamEvent{}
+		replay.events = replay.events[1:]
+	}
+	replay.events = append(replay.events, event)
+	replay.size += len(event.raw)
+}
+func (b *bridge) publish(raw []byte, m *message) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.eventSeq++
+	event := streamEvent{seq: b.eventSeq, raw: append([]byte(nil), raw...)}
+	b.recordLocked(event, m)
 	for ch := range b.clients {
 		select {
-		case ch <- append([]byte(nil), raw...):
+		case ch <- event:
 		default:
 			close(ch)
 			delete(b.clients, ch)
@@ -122,12 +168,12 @@ func (b *bridge) read(out io.Reader) {
 			b.requests[strings.Trim(string(m.ID), `"`)] = m.Method
 			b.mu.Unlock()
 		}
-		b.publish(raw)
+		b.publish(raw, &m)
 	}
 	if e := s.Err(); e != nil {
 		log.Printf("app-server read: %v", e)
 	}
-	b.publish([]byte(`{"method":"bridge/disconnected"}`))
+	b.publish([]byte(`{"method":"bridge/disconnected"}`), nil)
 }
 func newBridge(ctx context.Context) (*bridge, error) {
 	cmd := exec.CommandContext(ctx, "codex", "app-server", "--stdio")
@@ -143,7 +189,7 @@ func newBridge(ctx context.Context) (*bridge, error) {
 	if e = cmd.Start(); e != nil {
 		return nil, e
 	}
-	b := &bridge{in: in, cmd: cmd, pending: map[string]chan message{}, clients: map[chan []byte]struct{}{}, requests: map[string]string{}}
+	b := &bridge{in: in, cmd: cmd, pending: map[string]chan message{}, clients: map[chan streamEvent]struct{}{}, requests: map[string]string{}, replays: map[string]*eventReplay{}}
 	go b.read(out)
 	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -355,9 +401,19 @@ func main() {
 			apiError(w, 500, errors.New("streaming unavailable"))
 			return
 		}
-		ch := make(chan []byte, 256)
+		ch := make(chan streamEvent, 1024)
+		threadID := r.URL.Query().Get("threadId")
+		lastID, _ := strconv.ParseInt(r.Header.Get("Last-Event-ID"), 10, 64)
 		b.mu.Lock()
 		b.clients[ch] = struct{}{}
+		var replay []streamEvent
+		if state := b.replays[threadID]; state != nil {
+			for _, event := range state.events {
+				if event.seq > lastID {
+					replay = append(replay, event)
+				}
+			}
+		}
 		b.mu.Unlock()
 		defer func() {
 			b.mu.Lock()
@@ -368,16 +424,19 @@ func main() {
 			b.mu.Unlock()
 		}()
 		fmt.Fprint(w, ": connected\n\n")
+		for _, event := range replay {
+			fmt.Fprintf(w, "id: %d\ndata: %s\n\n", event.seq, event.raw)
+		}
 		f.Flush()
 		tick := time.NewTicker(20 * time.Second)
 		defer tick.Stop()
 		for {
 			select {
-			case raw, ok := <-ch:
+			case event, ok := <-ch:
 				if !ok {
 					return
 				}
-				fmt.Fprintf(w, "data: %s\n\n", raw)
+				fmt.Fprintf(w, "id: %d\ndata: %s\n\n", event.seq, event.raw)
 				f.Flush()
 			case <-tick.C:
 				fmt.Fprint(w, ": ping\n\n")
