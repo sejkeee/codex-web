@@ -1,10 +1,10 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import {
   Archive, ArrowUp, Check, ChevronDown, CircleAlert, Command, Folder,
-  Menu, MessageSquare, PanelLeftClose, Plus, RefreshCw, Search, Square,
+  LoaderCircle, Menu, MessageSquare, PanelLeftClose, Paperclip, Plus, RefreshCw, Search, Square,
   Terminal, X,
 } from '@lucide/vue'
 
@@ -26,7 +26,7 @@ const rpc = async (method, params = {}) => {
 }
 const render = value => DOMPurify.sanitize(marked.parse(value || '', { breaks: true }))
 const itemText = item => item.text ?? item.content?.map(part => part.text || '').join('') ?? ''
-const threadTitle = thread => thread.name || thread.preview || 'Новый чат'
+const threadTitle = thread => (thread.name || thread.preview || 'Новый чат').split('\n')[0]
 const projectName = path => path?.split('/').filter(Boolean).pop() || 'Без проекта'
 const timeLabel = seconds => seconds ? new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'short' }).format(new Date(seconds * 1000)) : ''
 
@@ -37,6 +37,8 @@ const models = ref([])
 const prompt = ref('')
 const cwd = ref(localStorage.getItem('codex-web-cwd') || '')
 const model = ref(localStorage.getItem('codex-web-model') || '')
+const effort = ref(localStorage.getItem('codex-web-effort') || '')
+const attachments = ref([])
 const status = ref('Подключение')
 const error = ref('')
 const busy = ref(false)
@@ -49,12 +51,24 @@ const query = ref('')
 const sidebar = ref(!matchMedia('(max-width: 760px)').matches)
 const conversation = ref(null)
 const composer = ref(null)
+const fileInput = ref(null)
 let events
 let errorTimer
 let archiveTimer
 const ownedThreads = new Set()
 
 const active = computed(() => threads.value.find(thread => thread.id === selected.value) || detail.value)
+const currentModel = computed(() => models.value.find(entry => entry.id === (model.value || active.value?.model)) || models.value.find(entry => entry.isDefault))
+const supportedEfforts = computed(() => currentModel.value?.supportedReasoningEfforts?.map(entry => entry.reasoningEffort) || [])
+const imageSupported = computed(() => !currentModel.value?.inputModalities || currentModel.value.inputModalities.includes('image'))
+const canSend = computed(() => !!prompt.value.trim() || attachments.value.length > 0)
+const effortLabels = { low: 'Низкий', medium: 'Средний', high: 'Высокий', xhigh: 'Очень высокий', max: 'Максимальный', ultra: 'Ультра' }
+watch(currentModel, () => {
+  if (effort.value && !supportedEfforts.value.includes(effort.value)) {
+    effort.value = ''
+    localStorage.removeItem('codex-web-effort')
+  }
+})
 const savedItems = computed(() => (detail.value?.turns || []).flatMap(turn => turn.items || []))
 const shown = computed(() => [
   ...savedItems.value,
@@ -107,6 +121,7 @@ async function openThread(id) {
   selected.value = id
   live.value = []
   approvals.value = []
+  clearAttachments()
   writerConflict.value = false
   if (matchMedia('(max-width: 760px)').matches) sidebar.value = false
   try {
@@ -124,12 +139,42 @@ function newChat() {
   currentTurn.value = ''
   writerConflict.value = false
   prompt.value = ''
+  clearAttachments()
   if (matchMedia('(max-width: 760px)').matches) sidebar.value = false
   nextTick(() => composer.value?.focus())
 }
+function clearAttachments() {
+  for (const attachment of attachments.value) URL.revokeObjectURL(attachment.preview)
+  attachments.value = []
+}
+function removeAttachment(id) {
+  const attachment = attachments.value.find(item => item.id === id)
+  if (attachment) URL.revokeObjectURL(attachment.preview)
+  attachments.value = attachments.value.filter(item => item.id !== id)
+}
+function onFiles(event) {
+  for (const file of event.target.files || []) {
+    if (attachments.value.length >= 5) { showError(new Error('Можно прикрепить не более пяти изображений.')); break }
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) { showError(new Error('Поддерживаются PNG, JPEG и WebP.')); continue }
+    if (file.size > 20 * 1024 * 1024) { showError(new Error('Изображение слишком большое (максимум 20 МБ).')); continue }
+    attachments.value.push({ id: crypto.randomUUID(), file, name: file.name, preview: URL.createObjectURL(file), path: '' })
+  }
+  event.target.value = ''
+}
+async function uploadAttachment(attachment) {
+  if (attachment.path) return attachment.path
+  const body = new FormData()
+  body.append('image', attachment.file)
+  const response = await fetch('/api/upload', { method: 'POST', body })
+  if (!response.ok) throw new Error((await response.text()).trim())
+  attachment.path = (await response.json()).path
+  return attachment.path
+}
 async function send() {
   const value = prompt.value.trim()
-  if (!value || busy.value) return
+  if ((!value && !attachments.value.length) || busy.value) return
+  if (attachments.value.length && !imageSupported.value) { showError(new Error('Выбранная модель не поддерживает изображения.')); return }
+  const pending = [...attachments.value]
   busy.value = true
   writerConflict.value = false
   prompt.value = ''
@@ -147,13 +192,19 @@ async function send() {
       await rpc('thread/resume', { threadId: id })
       ownedThreads.add(id)
     }
+    const paths = []
+    for (const attachment of pending) paths.push(await uploadAttachment(attachment))
+    const pathsText = paths.length ? `Изображения:\n${paths.map(path => `- ${path}`).join('\n')}` : ''
+    const messageText = [value, pathsText].filter(Boolean).join('\n\n')
     localId = `local-${Date.now()}`
-    live.value.push({ id: localId, type: 'userMessage', text: value })
+    live.value.push({ id: localId, type: 'userMessage', text: messageText })
     const result = await rpc('turn/start', {
       threadId: id,
-      input: [{ type: 'text', text: value }],
+      input: [{ type: 'text', text: messageText }, ...paths.map(path => ({ type: 'localImage', path }))],
       model: model.value || undefined,
+      effort: effort.value || undefined,
     })
+    clearAttachments()
     currentTurn.value = result.turn?.id
     status.value = 'Codex работает'
     scrollDown()
@@ -166,7 +217,7 @@ async function send() {
   }
 }
 async function forkAndSend() {
-  if (!selected.value || !prompt.value.trim() || busy.value) return
+  if (!selected.value || !canSend.value || busy.value) return
   busy.value = true
   try {
     const result = await rpc('thread/fork', { threadId: selected.value })
@@ -269,6 +320,7 @@ function keydown(event) {
 }
 const saveCwd = () => localStorage.setItem('codex-web-cwd', cwd.value)
 const saveModel = () => localStorage.setItem('codex-web-model', model.value)
+const saveEffort = () => localStorage.setItem('codex-web-effort', effort.value)
 const itemLabel = item => ({ reasoning: 'Размышление', commandExecution: 'Команда', fileChange: 'Изменения файлов', webSearch: 'Поиск', mcpToolCall: 'Инструмент' })[item.type] || 'Действие'
 const activitySummary = item => item.command || item.title || item.path || item.query || (item.tool && `${item.server} / ${item.tool}`) || itemLabel(item)
 const activityOutput = item => {
@@ -289,7 +341,7 @@ onMounted(async () => {
   await refresh()
   try { models.value = (await rpc('model/list')).data || [] } catch { /* Optional model list. */ }
 })
-onUnmounted(() => { events?.close(); clearTimeout(errorTimer); clearTimeout(archiveTimer); window.removeEventListener('keydown', keydown); breakpoint.removeEventListener('change', onBreakpoint) })
+onUnmounted(() => { events?.close(); clearAttachments(); clearTimeout(errorTimer); clearTimeout(archiveTimer); window.removeEventListener('keydown', keydown); breakpoint.removeEventListener('change', onBreakpoint) })
 </script>
 
 <template>
@@ -347,7 +399,11 @@ onUnmounted(() => { events?.close(); clearTimeout(errorTimer); clearTimeout(arch
 
       <div class="composer-area">
         <div v-for="request in approvals" :key="request.id" class="approval" role="alert"><div class="approval-copy"><strong>Подтвердите действие</strong><p>{{ request.params?.reason || request.params?.command || request.params?.message || request.method }}</p></div><div class="approval-actions"><button type="button" @click="decide(request, 'decline')">Отклонить</button><button type="button" class="approval-accept" @click="decide(request, 'accept')"><Check :size="15" /> Разрешить</button></div></div>
-        <div class="composer"><textarea ref="composer" v-model="prompt" rows="2" aria-label="Сообщение Codex" placeholder="Опишите задачу для Codex" @keydown.enter.exact.prevent="send"></textarea><div class="composer-controls"><div class="composer-settings"><label class="project-control" title="Абсолютный путь к папке проекта"><Folder :size="16" /><input v-model="cwd" aria-label="Папка проекта" placeholder="Папка проекта" :disabled="!!selected" @change="saveCwd"></label><label class="model-control"><span class="sr-only">Модель</span><select v-model="model" aria-label="Модель" @change="saveModel"><option value="">Модель по умолчанию</option><option v-for="entry in models" :key="entry.id" :value="entry.id">{{ entry.displayName || entry.id }}</option></select><ChevronDown :size="13" /></label></div><button v-if="busy" class="send-button stop-button" type="button" aria-label="Остановить ответ" title="Остановить ответ" @click="stop"><Square :size="15" fill="currentColor" /></button><button v-else class="send-button" type="button" aria-label="Отправить сообщение" title="Отправить сообщение" :disabled="!prompt.trim()" @click="send"><ArrowUp :size="18" :stroke-width="2.5" /></button></div></div>
+        <div class="composer">
+          <div v-if="attachments.length" class="attachment-list" aria-label="Прикреплённые изображения"><div v-for="attachment in attachments" :key="attachment.id" class="attachment"><img :src="attachment.preview" alt=""><span :title="attachment.path || attachment.name">{{ attachment.name }}</span><button type="button" :aria-label="`Убрать ${attachment.name}`" @click="removeAttachment(attachment.id)"><X :size="14" /></button></div></div>
+          <textarea ref="composer" v-model="prompt" rows="2" aria-label="Сообщение Codex" placeholder="Опишите задачу для Codex" @keydown.enter.exact.prevent="send"></textarea>
+          <div class="composer-controls"><div class="composer-settings"><label class="project-control" title="Абсолютный путь к папке проекта"><Folder :size="16" /><input v-model="cwd" aria-label="Папка проекта" placeholder="Папка проекта" :disabled="!!selected" @change="saveCwd"></label><label class="model-control"><span class="sr-only">Модель</span><select v-model="model" aria-label="Модель" @change="saveModel"><option value="">Модель по умолчанию</option><option v-for="entry in models" :key="entry.id" :value="entry.id">{{ entry.displayName || entry.id }}</option></select><ChevronDown :size="13" /></label><label class="model-control effort-control"><span class="sr-only">Уровень рассуждения</span><select v-model="effort" aria-label="Уровень рассуждения" :disabled="!supportedEfforts.length" @change="saveEffort"><option value="">Уровень: авто</option><option v-for="level in supportedEfforts" :key="level" :value="level">{{ level }} · {{ effortLabels[level] || level }}</option></select><ChevronDown :size="13" /></label></div><div class="composer-actions"><input ref="fileInput" class="sr-only" type="file" accept="image/png,image/jpeg,image/webp" multiple tabindex="-1" @change="onFiles"><button class="attach-button" type="button" aria-label="Прикрепить изображения" title="Прикрепить изображения (PNG, JPEG, WebP)" :disabled="busy || !imageSupported" @click="fileInput?.click()"><Paperclip :size="18" /></button><button v-if="busy && currentTurn" class="send-button stop-button" type="button" aria-label="Остановить ответ" title="Остановить ответ" @click="stop"><Square :size="15" fill="currentColor" /></button><button v-else-if="busy" class="send-button" type="button" aria-label="Отправка" disabled><LoaderCircle :size="18" class="upload-spinner" /></button><button v-else class="send-button" type="button" aria-label="Отправить сообщение" title="Отправить сообщение" :disabled="!canSend" @click="send"><ArrowUp :size="18" :stroke-width="2.5" /></button></div></div>
+        </div>
         <p class="composer-hint">Enter — отправить · Shift+Enter — новая строка</p>
       </div>
     </main>

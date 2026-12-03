@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -15,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -159,6 +162,87 @@ func jsonReply(w http.ResponseWriter, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 func apiError(w http.ResponseWriter, status int, e error) { http.Error(w, e.Error(), status) }
+
+const maxImageSize = 20 << 20
+
+func uploadDir() (string, error) {
+	root := os.Getenv("CODEX_HOME")
+	if root == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		root = filepath.Join(home, ".codex")
+	}
+	return filepath.Abs(filepath.Join(root, "codex-web", "uploads"))
+}
+
+func handleUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxImageSize+(1<<20))
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "Изображение слишком большое (максимум 20 МБ).", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "Не удалось прочитать изображение.", http.StatusBadRequest)
+		}
+		return
+	}
+	defer r.MultipartForm.RemoveAll()
+	file, header, err := r.FormFile("image")
+	if err != nil {
+		http.Error(w, "Выберите изображение.", http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxImageSize+1))
+	if err != nil {
+		apiError(w, http.StatusBadRequest, err)
+		return
+	}
+	if len(data) > maxImageSize {
+		http.Error(w, "Изображение слишком большое (максимум 20 МБ).", http.StatusRequestEntityTooLarge)
+		return
+	}
+	extension := map[string]string{"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}[http.DetectContentType(data)]
+	if extension == "" {
+		http.Error(w, "Поддерживаются PNG, JPEG и WebP.", http.StatusUnsupportedMediaType)
+		return
+	}
+	dir, err := uploadDir()
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		apiError(w, http.StatusInternalServerError, err)
+		return
+	}
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		apiError(w, http.StatusInternalServerError, err)
+		return
+	}
+	path := filepath.Join(dir, hex.EncodeToString(id[:])+extension)
+	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, err)
+		return
+	}
+	_, writeErr := out.Write(data)
+	closeErr := out.Close()
+	if writeErr != nil || closeErr != nil {
+		os.Remove(path)
+		apiError(w, http.StatusInternalServerError, errors.New("Не удалось сохранить изображение."))
+		return
+	}
+	jsonReply(w, map[string]any{"path": path, "name": filepath.Base(header.Filename), "size": len(data)})
+}
+
 func main() {
 	addr := flag.String("listen", "127.0.0.1:8765", "local listen address")
 	flag.Parse()
@@ -177,6 +261,7 @@ func main() {
 	}
 	defer b.cmd.Process.Kill()
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/upload", handleUpload)
 	mux.HandleFunc("/api/rpc", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" {
 			http.Error(w, "method not allowed", 405)
