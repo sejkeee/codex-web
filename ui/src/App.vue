@@ -75,10 +75,12 @@ const sidebar = ref(!matchMedia('(max-width: 760px)').matches)
 const conversation = ref(null)
 const followsBottom = ref(true)
 const composer = ref(null)
+const composerHeight = ref(Math.max(54, Math.min(640, Number(localStorage.getItem('codex-web-composer-height')) || 54)))
 const fileInput = ref(null)
 let events
 let errorTimer
 let archiveTimer
+let resizeStart
 const ownedThreads = new Set()
 const activeTurns = new Map()
 const progressByThread = reactive(new Map())
@@ -164,6 +166,27 @@ const scrollDown = (force = false) => {
   nextTick(() => {
     if (conversation.value && followsBottom.value) conversation.value.scrollTop = conversation.value.scrollHeight
   })
+}
+function startComposerResize(event) {
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  resizeStart = { y: event.clientY, height: composerHeight.value }
+  event.currentTarget.setPointerCapture(event.pointerId)
+  event.preventDefault()
+}
+function moveComposerResize(event) {
+  if (!resizeStart) return
+  const maxHeight = Math.max(54, Math.min(640, window.innerHeight * 0.6))
+  composerHeight.value = Math.max(54, Math.min(maxHeight, resizeStart.height + resizeStart.y - event.clientY))
+}
+function adjustComposerHeight(delta) {
+  const maxHeight = Math.max(54, Math.min(640, window.innerHeight * 0.6))
+  composerHeight.value = Math.max(54, Math.min(maxHeight, composerHeight.value + delta))
+  localStorage.setItem('codex-web-composer-height', String(Math.round(composerHeight.value)))
+}
+function endComposerResize() {
+  if (!resizeStart) return
+  resizeStart = null
+  localStorage.setItem('codex-web-composer-height', String(Math.round(composerHeight.value)))
 }
 const showError = cause => {
   error.value = `Не удалось выполнить действие. ${String(cause.message || cause)}`
@@ -603,8 +626,9 @@ onUnmounted(() => { events?.close(); clearInterval(clockTimer); for (const image
       <div class="composer-area">
         <div v-for="request in approvals" :key="request.id" class="approval" role="alert"><div class="approval-copy"><strong>Подтвердите действие</strong><p>{{ request.params?.reason || request.params?.command || request.params?.message || request.method }}</p></div><div class="approval-actions"><button type="button" @click="decide(request, 'decline')">Отклонить</button><button type="button" class="approval-accept" @click="decide(request, 'accept')"><Check :size="15" /> Разрешить</button></div></div>
         <div class="composer">
+          <button class="composer-resize-handle" type="button" aria-label="Изменить высоту поля ввода" title="Потяните вверх или вниз; клавиши ↑ и ↓" @pointerdown="startComposerResize" @pointermove="moveComposerResize" @pointerup="endComposerResize" @pointercancel="endComposerResize" @keydown.up.prevent="adjustComposerHeight(24)" @keydown.down.prevent="adjustComposerHeight(-24)"><span aria-hidden="true"></span></button>
           <div v-if="attachments.length" class="attachment-list" aria-label="Прикреплённые изображения"><div v-for="attachment in attachments" :key="attachment.id" class="attachment"><img :src="attachment.preview" alt=""><span :title="attachment.path || attachment.name">{{ attachment.name }}</span><button type="button" :aria-label="`Убрать ${attachment.name}`" @click="removeAttachment(attachment.id)"><X :size="14" /></button></div></div>
-          <textarea ref="composer" v-model="prompt" rows="2" aria-label="Сообщение Codex" placeholder="Опишите задачу для Codex" @keydown.enter.exact.prevent="send"></textarea>
+          <textarea ref="composer" v-model="prompt" rows="2" :style="{ height: `${composerHeight}px` }" aria-label="Сообщение Codex" placeholder="Опишите задачу для Codex" @keydown.enter.exact.prevent="send"></textarea>
           <div class="composer-controls" :class="{ 'has-active-turn': busy && currentTurn }">
             <div class="composer-settings">
               <label class="model-control"><span class="sr-only">Модель</span><select v-model="model" aria-label="Модель" @change="saveModel"><option value="">Модель по умолчанию</option><option v-for="entry in models" :key="entry.id" :value="entry.id">{{ entry.displayName || entry.id }}</option></select><ChevronDown :size="13" /></label>
