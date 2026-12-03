@@ -86,6 +86,14 @@ button:disabled, input:disabled { cursor: not-allowed; }
 .local-badge .connection-dot { width: 6px; height: 6px; background: #399565; }
 .error-banner { display: flex; align-items: center; gap: 10px; padding: 10px 27px; background: #fff0e9; border-bottom: 1px solid #f1c7b2; color: #803c26; font-size: 12px; line-height: 1.5; }
 .error-banner button { margin-left: auto; border: 0; background: transparent; color: inherit; display: grid; place-items: center; width: 28px; height: 28px; flex: none; }
+.writer-banner { display: flex; align-items: flex-start; gap: 12px; padding: 14px 27px; border-bottom: 1px solid #e8cdb5; background: #fff5e9; color: #633d2c; font-size: 12px; }
+.writer-banner > svg { flex: none; margin-top: 1px; }
+.writer-banner strong { font-size: 13px; }
+.writer-banner p { margin: 4px 0 0; line-height: 1.5; }
+.writer-actions { display: flex; align-items: center; gap: 7px; margin-left: auto; flex: none; }
+.writer-actions button { min-height: 34px; padding: 0 10px; border: 1px solid #caad95; border-radius: 7px; background: #fffdf9; color: #693e28; font-size: 11px; font-weight: 650; }
+.writer-actions button:last-child { border-color: #286750; background: #286750; color: #fff; }
+.writer-actions button:hover { filter: brightness(.94); }
 .undo-banner { position: absolute; z-index: 4; left: 50%; bottom: 155px; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 9px; background: #253e31; color: #f5faf5; box-shadow: 0 8px 24px rgba(20,40,26,.18); white-space: nowrap; font-size: 12px; }
 .undo-banner button { border: 0; background: transparent; color: #c5f0d0; font-size: 12px; font-weight: 650; }
 .undo-banner button:last-child { display: grid; place-items: center; width: 24px; height: 24px; color: #e2eee3; }
@@ -196,6 +204,9 @@ button:disabled, input:disabled { cursor: not-allowed; }
   .composer textarea, .project-control input, .model-control select, .search-field input { font-size: 16px; }
   .approval { align-items: stretch; flex-direction: column; }
   .approval-actions { justify-content: flex-end; }
+  .writer-banner { flex-wrap: wrap; padding: 12px 16px; }
+  .writer-banner > div:first-of-type { flex: 1; }
+  .writer-actions { width: 100%; justify-content: flex-end; }
 }
 @media (max-width: 390px) {
   .project-control input { width: 88px; }

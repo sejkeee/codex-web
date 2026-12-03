@@ -14,7 +14,14 @@ const rpc = async (method, params = {}) => {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ method, params }),
   })
-  if (!response.ok) throw new Error((await response.text()).trim())
+  if (!response.ok) {
+    const body = await response.text()
+    let data
+    try { data = JSON.parse(body) } catch { /* Older app-server errors are plain text. */ }
+    const error = new Error(data?.message || body.trim())
+    error.code = data?.code
+    throw error
+  }
   return response.json()
 }
 const render = value => DOMPurify.sanitize(marked.parse(value || '', { breaks: true }))
@@ -37,6 +44,7 @@ const currentTurn = ref('')
 const approvals = ref([])
 const live = ref([])
 const archivedThread = ref('')
+const writerConflict = ref(false)
 const query = ref('')
 const sidebar = ref(!matchMedia('(max-width: 760px)').matches)
 const conversation = ref(null)
@@ -44,6 +52,7 @@ const composer = ref(null)
 let events
 let errorTimer
 let archiveTimer
+const ownedThreads = new Set()
 
 const active = computed(() => threads.value.find(thread => thread.id === selected.value) || detail.value)
 const savedItems = computed(() => (detail.value?.turns || []).flatMap(turn => turn.items || []))
@@ -98,6 +107,7 @@ async function openThread(id) {
   selected.value = id
   live.value = []
   approvals.value = []
+  writerConflict.value = false
   if (matchMedia('(max-width: 760px)').matches) sidebar.value = false
   try {
     detail.value = (await rpc('thread/read', { threadId: id, includeTurns: true })).thread
@@ -112,6 +122,7 @@ function newChat() {
   approvals.value = []
   busy.value = false
   currentTurn.value = ''
+  writerConflict.value = false
   prompt.value = ''
   if (matchMedia('(max-width: 760px)').matches) sidebar.value = false
   nextTick(() => composer.value?.focus())
@@ -120,7 +131,9 @@ async function send() {
   const value = prompt.value.trim()
   if (!value || busy.value) return
   busy.value = true
+  writerConflict.value = false
   prompt.value = ''
+  let localId = ''
   try {
     let id = selected.value
     if (!id) {
@@ -128,11 +141,14 @@ async function send() {
       id = result.thread.id
       selected.value = id
       detail.value = { ...result.thread, turns: [] }
+      ownedThreads.add(id)
       refresh()
-    } else {
+    } else if (!ownedThreads.has(id)) {
       await rpc('thread/resume', { threadId: id })
+      ownedThreads.add(id)
     }
-    live.value.push({ id: `local-${Date.now()}`, type: 'userMessage', text: value })
+    localId = `local-${Date.now()}`
+    live.value.push({ id: localId, type: 'userMessage', text: value })
     const result = await rpc('turn/start', {
       threadId: id,
       input: [{ type: 'text', text: value }],
@@ -144,8 +160,30 @@ async function send() {
   } catch (cause) {
     busy.value = false
     prompt.value = value
-    showError(cause)
+    if (localId) live.value = live.value.filter(item => item.id !== localId)
+    if (cause.code === 'thread_in_use') writerConflict.value = true
+    else showError(cause)
   }
+}
+async function forkAndSend() {
+  if (!selected.value || !prompt.value.trim() || busy.value) return
+  busy.value = true
+  try {
+    const result = await rpc('thread/fork', { threadId: selected.value })
+    const id = result.thread.id
+    ownedThreads.add(id)
+    selected.value = id
+    detail.value = (await rpc('thread/read', { threadId: id, includeTurns: true })).thread
+    live.value = []
+    writerConflict.value = false
+    await refresh()
+  } catch (cause) {
+    showError(cause)
+    return
+  } finally {
+    busy.value = false
+  }
+  await send()
 }
 async function stop() {
   if (!currentTurn.value) return
@@ -157,6 +195,7 @@ async function archive() {
   try {
     const id = selected.value
     await rpc('thread/archive', { threadId: id })
+    ownedThreads.delete(id)
     newChat()
     archivedThread.value = id
     clearTimeout(archiveTimer)
@@ -189,7 +228,7 @@ function onEvent(event) {
   let message
   try { message = JSON.parse(event.data) } catch { return }
   const params = message.params || {}
-  if (message.method === 'bridge/disconnected') { status.value = 'Нет связи с Codex'; busy.value = false; return }
+  if (message.method === 'bridge/disconnected') { status.value = 'Нет связи с Codex'; busy.value = false; ownedThreads.clear(); return }
   if (message.id !== undefined && message.method) { approvals.value.push(message); return }
   if (params.threadId && selected.value && params.threadId !== selected.value) return
   if (message.method === 'item/agentMessage/delta') {
@@ -244,7 +283,7 @@ onMounted(async () => {
   events = new EventSource('/api/events')
   events.onmessage = onEvent
   events.onopen = () => { status.value = 'Подключено' }
-  events.onerror = () => { status.value = 'Переподключение' }
+  events.onerror = () => { status.value = 'Переподключение'; ownedThreads.clear() }
   window.addEventListener('keydown', keydown)
   breakpoint.addEventListener('change', onBreakpoint)
   await refresh()
@@ -281,7 +320,8 @@ onUnmounted(() => { events?.close(); clearTimeout(errorTimer); clearTimeout(arch
         <button v-if="selected" class="text-action" type="button" @click="archive"><Archive :size="16" /><span>Архивировать</span></button>
         <span class="local-badge"><span class="connection-dot"></span> На этом Mac</span>
       </header>
-      <div v-if="error" class="error-banner" role="alert"><CircleAlert :size="18" /><span>{{ error }} Проверьте путь проекта и подключение Codex.</span><button type="button" aria-label="Закрыть сообщение об ошибке" @click="error = ''"><X :size="16" /></button></div>
+      <div v-if="error" class="error-banner" role="alert"><CircleAlert :size="18" /><span>{{ error }}</span><button type="button" aria-label="Закрыть сообщение об ошибке" @click="error = ''"><X :size="16" /></button></div>
+      <div v-if="writerConflict" class="writer-banner" role="alert"><CircleAlert :size="19" /><div><strong>Этот чат открыт в другом клиенте Codex</strong><p>Закройте его в CLI и повторите отправку. Чтобы работать одновременно, создайте отдельную копию чата.</p></div><div class="writer-actions"><button type="button" @click="send">Повторить</button><button type="button" @click="forkAndSend">Создать копию и отправить</button></div></div>
       <div v-if="archivedThread" class="undo-banner" role="status"><Archive :size="16" /><span>Чат архивирован</span><button type="button" @click="restore">Вернуть</button><button type="button" aria-label="Закрыть уведомление" @click="archivedThread = ''"><X :size="15" /></button></div>
 
       <section ref="conversation" class="conversation" aria-label="Переписка">

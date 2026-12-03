@@ -32,6 +32,13 @@ type message struct {
 	Result json.RawMessage `json:"result,omitempty"`
 	Error  json.RawMessage `json:"error,omitempty"`
 }
+type rpcFailure struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *rpcFailure) Error() string { return e.Message }
+
 type bridge struct {
 	in       io.WriteCloser
 	cmd      *exec.Cmd
@@ -66,6 +73,10 @@ func (b *bridge) call(ctx context.Context, method string, params any) (json.RawM
 	select {
 	case m := <-ch:
 		if len(m.Error) > 0 {
+			var remote rpcFailure
+			if json.Unmarshal(m.Error, &remote) == nil && remote.Message != "" {
+				return nil, &remote
+			}
 			return nil, fmt.Errorf("codex: %s", m.Error)
 		}
 		return m.Result, nil
@@ -179,7 +190,7 @@ func main() {
 			apiError(w, 400, e)
 			return
 		}
-		allowed := map[string]bool{"thread/list": true, "thread/start": true, "thread/read": true, "thread/resume": true, "thread/archive": true, "thread/unarchive": true, "thread/compact/start": true, "turn/start": true, "turn/interrupt": true, "model/list": true, "config/read": true}
+		allowed := map[string]bool{"thread/list": true, "thread/start": true, "thread/read": true, "thread/resume": true, "thread/fork": true, "thread/archive": true, "thread/unarchive": true, "thread/compact/start": true, "turn/start": true, "turn/interrupt": true, "model/list": true, "config/read": true}
 		if !allowed[q.Method] {
 			apiError(w, 400, errors.New("unsupported method"))
 			return
@@ -195,6 +206,13 @@ func main() {
 		defer cancel()
 		res, e := b.call(c, q.Method, p)
 		if e != nil {
+			var remote *rpcFailure
+			if errors.As(e, &remote) && remote.Code == -32600 && strings.Contains(remote.Message, "already has an active writer") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				jsonReply(w, map[string]string{"code": "thread_in_use", "message": "Чат открыт для записи в другом клиенте Codex."})
+				return
+			}
 			apiError(w, 502, e)
 			return
 		}
