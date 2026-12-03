@@ -78,6 +78,11 @@ button:disabled, input:disabled { cursor: not-allowed; }
 .topbar-title { display: flex; align-items: center; gap: 10px; min-width: 0; font-size: 12px; color: var(--muted); }
 .topbar-title strong { min-width: 0; color: var(--ink); font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .topbar-project { flex: none; max-width: 170px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topbar-project-control { display: flex; align-items: center; gap: 7px; width: min(230px, 30vw); height: 32px; padding: 0 9px; border: 1px solid #d8e1da; border-radius: 7px; background: #f9fbf9; color: #5e7664; }
+.topbar-project-control:focus-within { border-color: var(--focus); }
+.topbar-project-control svg { flex: none; }
+.topbar-project-control input { width: 100%; min-width: 0; padding: 0; border: 0; outline: 0; background: transparent; color: #344a3c; font-size: 12px; }
+.topbar-project-control input::placeholder { color: #66776c; opacity: 1; }
 .topbar-separator { color: #a8b7ae; }
 .text-action { display: flex; align-items: center; gap: 7px; min-height: 32px; padding: 0 9px; margin-left: auto; border: 0; border-radius: 7px; background: transparent; color: #586860; font-size: 12px; }
 .text-action:hover { background: #e9eee9; color: var(--ink); }
@@ -166,11 +171,8 @@ button:disabled, input:disabled { cursor: not-allowed; }
 .composer textarea::placeholder { color: #687970; opacity: 1; }
 .composer-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .composer-settings { display: flex; align-items: center; gap: 7px; min-width: 0; }
-.project-control, .model-control { display: flex; align-items: center; gap: 6px; height: 31px; min-width: 0; padding: 0 8px; border: 1px solid #d8e1da; border-radius: 7px; color: #5e7664; background: #f9fbf9; }
-.project-control:focus-within, .model-control:focus-within { border-color: var(--focus); }
-.project-control input { width: 162px; min-width: 0; padding: 0; border: 0; outline: 0; background: transparent; color: #344a3c; font-size: 11px; }
-.project-control input:disabled { color: #6b7a70; }
-.project-control input::placeholder { color: #66776c; opacity: 1; }
+.model-control { display: flex; align-items: center; gap: 6px; height: 31px; min-width: 0; padding: 0 8px; border: 1px solid #d8e1da; border-radius: 7px; color: #5e7664; background: #f9fbf9; }
+.model-control:focus-within { border-color: var(--focus); }
 .model-control { position: relative; }
 .model-control select { width: 150px; appearance: none; border: 0; outline: 0; background: transparent; color: #344a3c; font-size: 11px; padding-right: 15px; cursor: pointer; }
 .model-control select:disabled { color: #82948a; }
@@ -196,8 +198,6 @@ button:disabled, input:disabled { cursor: not-allowed; }
   .thread-date { display: none; }
   .topbar-project { max-width: 110px; }
   .composer-settings { flex: 1; flex-wrap: wrap; }
-  .project-control { width: 100%; }
-  .project-control input { width: 100%; }
 }
 @media (max-width: 760px) {
   .sidebar { position: fixed; top: 0; bottom: 0; left: 0; z-index: 20; width: min(300px, 85vw); box-shadow: 15px 0 35px rgba(15,35,22,.2); transform: translateX(0); transition: transform 180ms ease-out; }
@@ -206,6 +206,7 @@ button:disabled, input:disabled { cursor: not-allowed; }
   .topbar { height: 54px; gap: 9px; padding: 0 13px; }
   .topbar-title { gap: 6px; }
   .topbar-project { max-width: 90px; }
+  .topbar-project-control { width: min(145px, 32vw); padding: 0 7px; }
   .text-action span, .local-badge { display: none; }
   .text-action { min-height: 40px; padding: 0 10px; }
   .welcome { padding: 28px 22px 40px; justify-content: center; }
@@ -220,7 +221,7 @@ button:disabled, input:disabled { cursor: not-allowed; }
   .model-control select, .effort-control select { width: 100%; min-width: 0; }
   .effort-control { flex: 0 0 105px; }
   .composer-hint { font-size: 10px; }
-  .composer textarea, .project-control input, .model-control select, .search-field input { font-size: 16px; }
+  .composer textarea, .topbar-project-control input, .model-control select, .search-field input { font-size: 16px; }
   .approval { align-items: stretch; flex-direction: column; }
   .approval-actions { justify-content: flex-end; }
   .writer-banner { flex-wrap: wrap; padding: 12px 16px; }
