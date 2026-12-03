@@ -275,7 +275,7 @@ func main() {
 			apiError(w, 400, e)
 			return
 		}
-		allowed := map[string]bool{"thread/list": true, "thread/start": true, "thread/read": true, "thread/resume": true, "thread/fork": true, "thread/archive": true, "thread/unarchive": true, "thread/compact/start": true, "turn/start": true, "turn/interrupt": true, "model/list": true, "config/read": true}
+		allowed := map[string]bool{"thread/list": true, "thread/start": true, "thread/read": true, "thread/resume": true, "thread/fork": true, "thread/archive": true, "thread/unarchive": true, "thread/compact/start": true, "turn/start": true, "turn/steer": true, "turn/interrupt": true, "model/list": true, "config/read": true}
 		if !allowed[q.Method] {
 			apiError(w, 400, errors.New("unsupported method"))
 			return

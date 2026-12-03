@@ -51,6 +51,7 @@ const attachments = ref([])
 const status = ref('Подключение')
 const error = ref('')
 const busy = ref(false)
+const sending = ref(false)
 const currentTurn = ref('')
 const approvals = ref([])
 const live = ref([])
@@ -66,6 +67,7 @@ let events
 let errorTimer
 let archiveTimer
 const ownedThreads = new Set()
+const activeTurns = new Map()
 
 const active = computed(() => threads.value.find(thread => thread.id === selected.value) || detail.value)
 const currentModel = computed(() => models.value.find(entry => entry.id === (model.value || active.value?.model)) || models.value.find(entry => entry.isDefault))
@@ -181,6 +183,8 @@ function switchComposer(id, thread) {
   selected.value = id
   prompt.value = typeof drafts[id || 'new'] === 'string' ? drafts[id || 'new'] : ''
   attachments.value = attachmentDrafts.get(id || 'new') || []
+  currentTurn.value = activeTurns.get(id) || ''
+  busy.value = !!currentTurn.value
   loadSettings(thread)
 }
 function clearAttachments() {
@@ -213,26 +217,35 @@ async function uploadAttachment(attachment) {
 }
 async function send() {
   const value = prompt.value.trim()
-  if ((!value && !attachments.value.length) || busy.value) return
+  if ((!value && !attachments.value.length) || sending.value || (busy.value && !currentTurn.value)) return
   if (attachments.value.length && !imageSupported.value) { showError(new Error('Выбранная модель не поддерживает изображения.')); return }
   const pending = [...attachments.value]
-  busy.value = true
+  const chosenCwd = cwd.value
+  const chosenModel = model.value
+  const chosenEffort = effort.value
+  const activeTurnId = currentTurn.value
+  let id = selected.value
+  let targetKey = id || 'new'
+  sending.value = true
+  if (!activeTurnId) busy.value = true
   writerConflict.value = false
   prompt.value = ''
   let localId = ''
   try {
-    let id = selected.value
     if (!id) {
       const result = await rpc('thread/start', {
-        cwd: cwd.value || undefined,
-        model: model.value || undefined,
+        cwd: chosenCwd || undefined,
+        model: chosenModel || undefined,
         approvalPolicy: 'never',
         sandbox: 'danger-full-access',
       })
       id = result.thread.id
+      targetKey = id
       attachmentDrafts.delete('new')
-      selected.value = id
-      detail.value = { ...result.thread, turns: [] }
+      if (!selected.value) {
+        selected.value = id
+        detail.value = { ...result.thread, turns: [] }
+      }
       ownedThreads.add(id)
       refresh()
     } else if (!ownedThreads.has(id)) {
@@ -244,25 +257,41 @@ async function send() {
     const pathsText = paths.length ? `Изображения:\n${paths.map(path => `- ${path}`).join('\n')}` : ''
     const messageText = [value, pathsText].filter(Boolean).join('\n\n')
     localId = `local-${Date.now()}`
-    live.value.push({ id: localId, type: 'userMessage', text: messageText })
-    const result = await rpc('turn/start', {
-      threadId: id,
-      input: [{ type: 'text', text: messageText }, ...paths.map(path => ({ type: 'localImage', path }))],
-      model: model.value || undefined,
-      effort: effort.value || undefined,
-    })
-    delete pendingSettings[id]
-    localStorage.setItem('codex-web-pending-settings', JSON.stringify(pendingSettings))
-    clearAttachments()
-    currentTurn.value = result.turn?.id
-    status.value = 'Codex работает'
-    scrollDown(true)
+    if (selected.value === id) live.value.push({ id: localId, type: 'userMessage', text: messageText })
+    const input = [{ type: 'text', text: messageText }, ...paths.map(path => ({ type: 'localImage', path }))]
+    if (activeTurnId && activeTurns.get(id) === activeTurnId) {
+      await rpc('turn/steer', { threadId: id, expectedTurnId: activeTurnId, input })
+    } else {
+      const result = await rpc('turn/start', {
+        threadId: id,
+        input,
+        model: chosenModel || undefined,
+        effort: chosenEffort || undefined,
+      })
+      delete pendingSettings[id]
+      localStorage.setItem('codex-web-pending-settings', JSON.stringify(pendingSettings))
+      if (result.turn?.id) activeTurns.set(id, result.turn.id)
+      if (selected.value === id) {
+        currentTurn.value = result.turn?.id || ''
+        busy.value = true
+        status.value = 'Codex работает'
+      }
+    }
+    if (selected.value === id) { clearAttachments(); scrollDown(true) }
+    else {
+      for (const attachment of pending) URL.revokeObjectURL(attachment.preview)
+      attachmentDrafts.delete(targetKey)
+    }
   } catch (cause) {
-    busy.value = false
-    prompt.value = value
+    if (!activeTurnId && selected.value === id) busy.value = false
+    const restored = [value, selected.value === targetKey ? prompt.value.trim() : drafts[targetKey] || ''].filter(Boolean).join('\n\n')
+    if (selected.value === targetKey || (!id && !selected.value)) prompt.value = restored
+    else { drafts[targetKey] = restored; localStorage.setItem('codex-web-drafts', JSON.stringify(drafts)) }
     if (localId) live.value = live.value.filter(item => item.id !== localId)
-    if (cause.code === 'thread_in_use') writerConflict.value = true
+    if (cause.code === 'thread_in_use' && selected.value === id) writerConflict.value = true
     else showError(cause)
+  } finally {
+    sending.value = false
   }
 }
 async function forkAndSend() {
@@ -338,11 +367,17 @@ async function decide(request, decision) {
     approvals.value = approvals.value.filter(item => item.id !== request.id)
   } catch (cause) { showError(cause) }
 }
+function replaceLocalUserMessage() {
+  const index = live.value.findIndex(item => item.type === 'userMessage' && item.id?.startsWith('local-'))
+  if (index >= 0) live.value.splice(index, 1)
+}
 function onEvent(event) {
   let message
   try { message = JSON.parse(event.data) } catch { return }
   const params = message.params || {}
-  if (message.method === 'bridge/disconnected') { status.value = 'Нет связи с Codex'; busy.value = false; ownedThreads.clear(); return }
+  if (message.method === 'bridge/disconnected') { status.value = 'Нет связи с Codex'; busy.value = false; currentTurn.value = ''; activeTurns.clear(); ownedThreads.clear(); return }
+  if (message.method === 'turn/started' && params.threadId && params.turn?.id) activeTurns.set(params.threadId, params.turn.id)
+  if (message.method === 'turn/completed' && params.threadId) activeTurns.delete(params.threadId)
   if (params.threadId && params.threadId !== selected.value) return
   if (message.id !== undefined && message.method) { approvals.value.push(message); return }
   if (message.method === 'item/agentMessage/delta') {
@@ -351,11 +386,11 @@ function onEvent(event) {
     item.text += params.delta || ''
     scrollDown()
   } else if (message.method === 'item/started' && params.item) {
-    if (params.item.type === 'userMessage') live.value = live.value.filter(item => !item.id.startsWith('local-'))
+    if (params.item.type === 'userMessage' && !live.value.some(item => item.id === params.item.id)) replaceLocalUserMessage()
     if (!live.value.some(item => item.id === params.item.id)) live.value.push(params.item)
     scrollDown()
   } else if (message.method === 'item/completed' && params.item) {
-    if (params.item.type === 'userMessage') live.value = live.value.filter(item => !item.id.startsWith('local-'))
+    if (params.item.type === 'userMessage' && !live.value.some(item => item.id === params.item.id)) replaceLocalUserMessage()
     const index = live.value.findIndex(item => item.id === params.item.id)
     if (index >= 0) live.value[index] = params.item
     else live.value.push(params.item)
@@ -369,9 +404,10 @@ function onEvent(event) {
     currentTurn.value = ''
     status.value = params.turn?.status === 'completed' ? 'Готово' : `Ход: ${params.turn?.status || 'завершён'}`
     if (selected.value) {
-      rpc('thread/read', { threadId: selected.value, includeTurns: true })
-        .then(result => { detail.value = result.thread; live.value = []; scrollDown() })
-        .catch(showError)
+      const id = selected.value
+      rpc('thread/read', { threadId: id, includeTurns: true })
+        .then(result => { if (selected.value === id) { detail.value = result.thread; live.value = []; scrollDown() } })
+        .catch(cause => { if (selected.value === id) showError(cause) })
       refresh()
     }
   }
@@ -475,7 +511,7 @@ onUnmounted(() => { events?.close(); for (const images of attachmentDrafts.value
         <div class="composer">
           <div v-if="attachments.length" class="attachment-list" aria-label="Прикреплённые изображения"><div v-for="attachment in attachments" :key="attachment.id" class="attachment"><img :src="attachment.preview" alt=""><span :title="attachment.path || attachment.name">{{ attachment.name }}</span><button type="button" :aria-label="`Убрать ${attachment.name}`" @click="removeAttachment(attachment.id)"><X :size="14" /></button></div></div>
           <textarea ref="composer" v-model="prompt" rows="2" aria-label="Сообщение Codex" placeholder="Опишите задачу для Codex" @keydown.enter.exact.prevent="send"></textarea>
-          <div class="composer-controls"><div class="composer-settings"><label class="model-control"><span class="sr-only">Модель</span><select v-model="model" aria-label="Модель" @change="saveModel"><option value="">Модель по умолчанию</option><option v-for="entry in models" :key="entry.id" :value="entry.id">{{ entry.displayName || entry.id }}</option></select><ChevronDown :size="13" /></label><label class="model-control effort-control"><span class="sr-only">Уровень рассуждения</span><select v-model="effort" aria-label="Уровень рассуждения" :disabled="!supportedEfforts.length" @change="saveEffort"><option value="">Уровень: авто</option><option v-for="level in supportedEfforts" :key="level" :value="level">{{ level }} · {{ effortLabels[level] || level }}</option></select><ChevronDown :size="13" /></label></div><div class="composer-actions"><input ref="fileInput" class="sr-only" type="file" accept="image/png,image/jpeg,image/webp" multiple tabindex="-1" @change="onFiles"><button class="attach-button" type="button" aria-label="Прикрепить изображения" title="Прикрепить изображения (PNG, JPEG, WebP)" :disabled="busy || !imageSupported" @click="fileInput?.click()"><Paperclip :size="18" /></button><button v-if="busy && currentTurn" class="send-button stop-button" type="button" aria-label="Остановить ответ" title="Остановить ответ" @click="stop"><Square :size="15" fill="currentColor" /></button><button v-else-if="busy" class="send-button" type="button" aria-label="Отправка" disabled><LoaderCircle :size="18" class="upload-spinner" /></button><button v-else class="send-button" type="button" aria-label="Отправить сообщение" title="Отправить сообщение" :disabled="!canSend" @click="send"><ArrowUp :size="18" :stroke-width="2.5" /></button></div></div>
+          <div class="composer-controls" :class="{ 'has-active-turn': busy && currentTurn }"><div class="composer-settings"><label class="model-control"><span class="sr-only">Модель</span><select v-model="model" aria-label="Модель" @change="saveModel"><option value="">Модель по умолчанию</option><option v-for="entry in models" :key="entry.id" :value="entry.id">{{ entry.displayName || entry.id }}</option></select><ChevronDown :size="13" /></label><label class="model-control effort-control"><span class="sr-only">Уровень рассуждения</span><select v-model="effort" aria-label="Уровень рассуждения" :disabled="!supportedEfforts.length" @change="saveEffort"><option value="">Уровень: авто</option><option v-for="level in supportedEfforts" :key="level" :value="level">{{ level }} · {{ effortLabels[level] || level }}</option></select><ChevronDown :size="13" /></label></div><div class="composer-actions"><input ref="fileInput" class="sr-only" type="file" accept="image/png,image/jpeg,image/webp" multiple tabindex="-1" @change="onFiles"><button class="attach-button" type="button" aria-label="Прикрепить изображения" title="Прикрепить изображения (PNG, JPEG, WebP)" :disabled="sending || !imageSupported" @click="fileInput?.click()"><Paperclip :size="18" /></button><button v-if="busy && currentTurn" class="send-button stop-button" type="button" aria-label="Остановить ответ" title="Остановить ответ" @click="stop"><Square :size="15" fill="currentColor" /></button><button v-if="sending" class="send-button" type="button" aria-label="Отправка" disabled><LoaderCircle :size="18" class="upload-spinner" /></button><button v-else class="send-button" type="button" aria-label="Отправить сообщение" title="Отправить сообщение" :disabled="!canSend || (busy && !currentTurn)" @click="send"><ArrowUp :size="18" :stroke-width="2.5" /></button></div></div>
         </div>
         <p class="composer-hint">Enter — отправить · Shift+Enter — новая строка</p>
       </div>

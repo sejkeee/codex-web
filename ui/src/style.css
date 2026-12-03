@@ -229,6 +229,9 @@ button:disabled, input:disabled { cursor: not-allowed; }
   .writer-actions { width: 100%; justify-content: flex-end; }
 }
 @media (max-width: 390px) {
+  .composer-controls.has-active-turn { flex-wrap: wrap; }
+  .composer-controls.has-active-turn .composer-settings { flex: 1 1 100%; }
+  .composer-controls.has-active-turn .composer-actions { margin-left: auto; }
   .effort-control { flex-basis: 87px; }
   .composer-actions { gap: 0; }
   .attach-button, .send-button { width: 36px; height: 36px; }
