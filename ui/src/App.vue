@@ -59,6 +59,7 @@ const writerConflict = ref(false)
 const query = ref('')
 const sidebar = ref(!matchMedia('(max-width: 760px)').matches)
 const conversation = ref(null)
+const followsBottom = ref(true)
 const composer = ref(null)
 const fileInput = ref(null)
 let events
@@ -122,7 +123,17 @@ const groups = computed(() => {
   return result
 })
 
-const scrollDown = () => nextTick(() => { if (conversation.value) conversation.value.scrollTop = conversation.value.scrollHeight })
+const onConversationScroll = () => {
+  const element = conversation.value
+  if (element) followsBottom.value = element.scrollHeight - element.scrollTop - element.clientHeight <= 8
+}
+const scrollDown = (force = false) => {
+  if (!force && !followsBottom.value) return
+  if (force) followsBottom.value = true
+  nextTick(() => {
+    if (conversation.value && followsBottom.value) conversation.value.scrollTop = conversation.value.scrollHeight
+  })
+}
 const showError = cause => {
   error.value = `Не удалось выполнить действие. ${String(cause.message || cause)}`
   clearTimeout(errorTimer)
@@ -146,7 +157,7 @@ async function openThread(id) {
     detail.value = thread
     cwd.value = detail.value?.cwd || cwd.value
     loadSettings(thread)
-    scrollDown()
+    scrollDown(true)
   } catch (cause) { if (selected.value === id) showError(cause) }
 }
 function newChat() {
@@ -212,7 +223,12 @@ async function send() {
   try {
     let id = selected.value
     if (!id) {
-      const result = await rpc('thread/start', { cwd: cwd.value || undefined, model: model.value || undefined })
+      const result = await rpc('thread/start', {
+        cwd: cwd.value || undefined,
+        model: model.value || undefined,
+        approvalPolicy: 'never',
+        sandbox: 'danger-full-access',
+      })
       id = result.thread.id
       attachmentDrafts.delete('new')
       selected.value = id
@@ -240,7 +256,7 @@ async function send() {
     clearAttachments()
     currentTurn.value = result.turn?.id
     status.value = 'Codex работает'
-    scrollDown()
+    scrollDown(true)
   } catch (cause) {
     busy.value = false
     prompt.value = value
@@ -327,17 +343,19 @@ function onEvent(event) {
   try { message = JSON.parse(event.data) } catch { return }
   const params = message.params || {}
   if (message.method === 'bridge/disconnected') { status.value = 'Нет связи с Codex'; busy.value = false; ownedThreads.clear(); return }
+  if (params.threadId && params.threadId !== selected.value) return
   if (message.id !== undefined && message.method) { approvals.value.push(message); return }
-  if (params.threadId && selected.value && params.threadId !== selected.value) return
   if (message.method === 'item/agentMessage/delta') {
     let item = live.value.find(entry => entry.id === params.itemId)
     if (!item) { item = { id: params.itemId, type: 'agentMessage', text: '' }; live.value.push(item) }
     item.text += params.delta || ''
     scrollDown()
   } else if (message.method === 'item/started' && params.item) {
+    if (params.item.type === 'userMessage') live.value = live.value.filter(item => !item.id.startsWith('local-'))
     if (!live.value.some(item => item.id === params.item.id)) live.value.push(params.item)
     scrollDown()
   } else if (message.method === 'item/completed' && params.item) {
+    if (params.item.type === 'userMessage') live.value = live.value.filter(item => !item.id.startsWith('local-'))
     const index = live.value.findIndex(item => item.id === params.item.id)
     if (index >= 0) live.value[index] = params.item
     else live.value.push(params.item)
@@ -431,7 +449,7 @@ onUnmounted(() => { events?.close(); for (const images of attachmentDrafts.value
       <div v-if="writerConflict" class="writer-banner" role="alert"><CircleAlert :size="19" /><div><strong>Этот чат открыт в другом клиенте Codex</strong><p>Закройте его в CLI и повторите отправку. Чтобы работать одновременно, создайте отдельную копию чата.</p></div><div class="writer-actions"><button type="button" @click="send">Повторить</button><button type="button" @click="forkAndSend">Создать копию и отправить</button></div></div>
       <div v-if="archivedThread" class="undo-banner" role="status"><Archive :size="16" /><span>Чат архивирован</span><button type="button" @click="restore">Вернуть</button><button type="button" aria-label="Закрыть уведомление" @click="archivedThread = ''"><X :size="15" /></button></div>
 
-      <section ref="conversation" class="conversation" aria-label="Переписка">
+      <section ref="conversation" class="conversation" aria-label="Переписка" @scroll="onConversationScroll">
         <div v-if="!selected && !shown.length" class="welcome">
           <div class="welcome-symbol"><Terminal :size="24" :stroke-width="1.7" /></div>
           <h1>С чего начнём?</h1>
