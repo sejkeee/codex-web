@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import {
@@ -68,12 +68,24 @@ let errorTimer
 let archiveTimer
 const ownedThreads = new Set()
 const activeTurns = new Map()
+const progressByThread = reactive(new Map())
+const now = ref(Date.now())
+let clockTimer
 
 const active = computed(() => threads.value.find(thread => thread.id === selected.value) || detail.value)
 const currentModel = computed(() => models.value.find(entry => entry.id === (model.value || active.value?.model)) || models.value.find(entry => entry.isDefault))
 const supportedEfforts = computed(() => currentModel.value?.supportedReasoningEfforts?.map(entry => entry.reasoningEffort) || [])
 const imageSupported = computed(() => !currentModel.value?.inputModalities || currentModel.value.inputModalities.includes('image'))
 const canSend = computed(() => !!prompt.value.trim() || attachments.value.length > 0)
+const workingProgress = computed(() => progressByThread.get(selected.value || 'new'))
+const workingSeconds = computed(() => Math.max(0, Math.floor((now.value - (workingProgress.value?.startedAt || now.value)) / 1000)))
+const quietSeconds = computed(() => Math.max(0, Math.floor((now.value - (workingProgress.value?.lastEventAt || now.value)) / 1000)))
+const durationLabel = seconds => {
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor(seconds / 60) % 60
+  const rest = String(seconds % 60).padStart(2, '0')
+  return hours ? `${hours}:${String(minutes).padStart(2, '0')}:${rest}` : `${minutes}:${rest}`
+}
 const effortLabels = { low: 'Низкий', medium: 'Средний', high: 'Высокий', xhigh: 'Очень высокий', max: 'Максимальный', ultra: 'Ультра' }
 watch(prompt, value => {
   const key = selected.value || 'new'
@@ -141,6 +153,31 @@ const showError = cause => {
   clearTimeout(errorTimer)
   errorTimer = setTimeout(() => { error.value = '' }, 10000)
 }
+function beginWork(threadId, startedAt) {
+  const previous = progressByThread.get(threadId)
+  progressByThread.set(threadId, {
+    startedAt: startedAt ? startedAt * 1000 : previous?.startedAt || Date.now(),
+    lastEventAt: Date.now(),
+  })
+}
+function noteWorkEvent(threadId) {
+  const progress = progressByThread.get(threadId)
+  if (progress && Date.now() - progress.lastEventAt >= 1000) progressByThread.set(threadId, { ...progress, lastEventAt: Date.now() })
+}
+function syncThreadActivity(thread) {
+  const turn = thread?.turns?.at(-1)
+  if (turn?.status === 'inProgress') {
+    activeTurns.set(thread.id, turn.id)
+    beginWork(thread.id, turn.startedAt)
+    currentTurn.value = turn.id
+    busy.value = true
+  } else if (turn?.id && activeTurns.get(thread.id) === turn.id) {
+    activeTurns.delete(thread.id)
+    progressByThread.delete(thread.id)
+    currentTurn.value = ''
+    busy.value = false
+  }
+}
 async function refresh() {
   try { threads.value = (await rpc('thread/list', { limit: 100 })).data || [] }
   catch (cause) { showError(cause) }
@@ -159,6 +196,7 @@ async function openThread(id) {
     detail.value = thread
     cwd.value = detail.value?.cwd || cwd.value
     loadSettings(thread)
+    syncThreadActivity(thread)
     scrollDown(true)
   } catch (cause) { if (selected.value === id) showError(cause) }
 }
@@ -227,7 +265,7 @@ async function send() {
   let id = selected.value
   let targetKey = id || 'new'
   sending.value = true
-  if (!activeTurnId) busy.value = true
+  if (!activeTurnId) { busy.value = true; beginWork(targetKey) }
   writerConflict.value = false
   prompt.value = ''
   let localId = ''
@@ -242,6 +280,7 @@ async function send() {
       id = result.thread.id
       targetKey = id
       attachmentDrafts.delete('new')
+      if (progressByThread.has('new')) { progressByThread.set(id, progressByThread.get('new')); progressByThread.delete('new') }
       if (!selected.value) {
         selected.value = id
         detail.value = { ...result.thread, turns: [] }
@@ -261,6 +300,7 @@ async function send() {
     const input = [{ type: 'text', text: messageText }, ...paths.map(path => ({ type: 'localImage', path }))]
     if (activeTurnId && activeTurns.get(id) === activeTurnId) {
       await rpc('turn/steer', { threadId: id, expectedTurnId: activeTurnId, input })
+      noteWorkEvent(id)
     } else {
       const result = await rpc('turn/start', {
         threadId: id,
@@ -271,6 +311,7 @@ async function send() {
       delete pendingSettings[id]
       localStorage.setItem('codex-web-pending-settings', JSON.stringify(pendingSettings))
       if (result.turn?.id) activeTurns.set(id, result.turn.id)
+      beginWork(id, result.turn?.startedAt)
       if (selected.value === id) {
         currentTurn.value = result.turn?.id || ''
         busy.value = true
@@ -284,6 +325,7 @@ async function send() {
     }
   } catch (cause) {
     if (!activeTurnId && selected.value === id) busy.value = false
+    if (!activeTurnId && !activeTurns.has(id)) progressByThread.delete(targetKey)
     const restored = [value, selected.value === targetKey ? prompt.value.trim() : drafts[targetKey] || ''].filter(Boolean).join('\n\n')
     if (selected.value === targetKey || (!id && !selected.value)) prompt.value = restored
     else { drafts[targetKey] = restored; localStorage.setItem('codex-web-drafts', JSON.stringify(drafts)) }
@@ -375,9 +417,10 @@ function onEvent(event) {
   let message
   try { message = JSON.parse(event.data) } catch { return }
   const params = message.params || {}
-  if (message.method === 'bridge/disconnected') { status.value = 'Нет связи с Codex'; busy.value = false; currentTurn.value = ''; activeTurns.clear(); ownedThreads.clear(); return }
-  if (message.method === 'turn/started' && params.threadId && params.turn?.id) activeTurns.set(params.threadId, params.turn.id)
-  if (message.method === 'turn/completed' && params.threadId) activeTurns.delete(params.threadId)
+  if (message.method === 'bridge/disconnected') { status.value = 'Нет связи с Codex'; busy.value = false; currentTurn.value = ''; activeTurns.clear(); progressByThread.clear(); ownedThreads.clear(); return }
+  if (message.method === 'turn/started' && params.threadId && params.turn?.id) { activeTurns.set(params.threadId, params.turn.id); beginWork(params.threadId, params.turn.startedAt) }
+  if (message.method === 'turn/completed' && params.threadId) { activeTurns.delete(params.threadId); progressByThread.delete(params.threadId) }
+  else if (message.method.startsWith('item/') && params.threadId) noteWorkEvent(params.threadId)
   if (params.threadId && params.threadId !== selected.value) return
   if (message.id !== undefined && message.method) { approvals.value.push(message); return }
   if (message.method === 'item/agentMessage/delta') {
@@ -441,16 +484,25 @@ const breakpoint = matchMedia('(max-width: 760px)')
 const onBreakpoint = event => { sidebar.value = !event.matches }
 
 onMounted(async () => {
+  clockTimer = setInterval(() => { now.value = Date.now() }, 1000)
   events = new EventSource('/api/events')
   events.onmessage = onEvent
-  events.onopen = () => { status.value = 'Подключено' }
+  events.onopen = () => {
+    status.value = 'Подключено'
+    if (selected.value) {
+      const id = selected.value
+      rpc('thread/read', { threadId: id, includeTurns: true })
+        .then(result => { if (selected.value === id) { detail.value = result.thread; syncThreadActivity(result.thread) } })
+        .catch(() => {})
+    }
+  }
   events.onerror = () => { status.value = 'Переподключение'; ownedThreads.clear() }
   window.addEventListener('keydown', keydown)
   breakpoint.addEventListener('change', onBreakpoint)
   await refresh()
   try { models.value = (await rpc('model/list')).data || [] } catch { /* Optional model list. */ }
 })
-onUnmounted(() => { events?.close(); for (const images of attachmentDrafts.values()) for (const image of images) URL.revokeObjectURL(image.preview); clearAttachments(); clearTimeout(errorTimer); clearTimeout(archiveTimer); window.removeEventListener('keydown', keydown); breakpoint.removeEventListener('change', onBreakpoint) })
+onUnmounted(() => { events?.close(); clearInterval(clockTimer); for (const images of attachmentDrafts.values()) for (const image of images) URL.revokeObjectURL(image.preview); clearAttachments(); clearTimeout(errorTimer); clearTimeout(archiveTimer); window.removeEventListener('keydown', keydown); breakpoint.removeEventListener('change', onBreakpoint) })
 </script>
 
 <template>
@@ -502,7 +554,7 @@ onUnmounted(() => { events?.close(); for (const images of attachmentDrafts.value
             <template v-else-if="item.type === 'agentMessage'"><div class="assistant-mark"><Command :size="16" :stroke-width="2.3" /></div><div class="assistant-content"><div class="message-author">Codex</div><div class="markdown" v-html="render(itemText(item))"></div></div></template>
             <details v-else class="activity-group"><summary><Terminal :size="15" /><span>Действия Codex</span><span class="activity-count">{{ item.entries.length }}</span><ChevronDown :size="15" class="activity-chevron" /></summary><div class="activity-group-content"><details v-for="entry in item.entries" :key="entry.id" class="activity"><summary><Terminal v-if="entry.type === 'commandExecution'" :size="15" /><MessageSquare v-else :size="15" /><span class="activity-title">{{ itemLabel(entry) }}</span><span class="activity-description">{{ activitySummary(entry) }}</span><ChevronDown :size="15" class="activity-chevron" /></summary><div class="activity-body"><pre v-if="activityOutput(entry)">{{ activityOutput(entry) }}</pre><p v-else>Подробности недоступны</p></div></details></div></details>
           </div>
-          <div v-if="busy" class="working" role="status"><span class="working-pulse"></span> Codex работает над задачей…</div>
+          <div v-if="busy" class="working" role="status" aria-live="off"><span class="working-pulse" aria-hidden="true"></span><div class="working-copy"><strong>{{ status === 'Переподключение' ? 'Переподключаемся к Codex' : 'Codex работает' }}</strong><span>В работе {{ durationLabel(workingSeconds) }}<template v-if="quietSeconds >= 15"> · Нет новых событий {{ durationLabel(quietSeconds) }}</template></span></div></div>
         </div>
       </section>
 

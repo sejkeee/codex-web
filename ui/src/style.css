@@ -154,8 +154,11 @@ button:disabled, input:disabled { cursor: not-allowed; }
 .activity-body { padding: 0 12px 12px 35px; font-size: 12px; overflow-wrap: anywhere; }
 .activity-body p { margin: 0 0 8px; }
 .activity-body pre { max-height: 280px; overflow: auto; margin: 0; padding: 12px; border-radius: 7px; background: #e7ede8; color: #263a2d; line-height: 1.5; white-space: pre-wrap; }
-.working { display: flex; align-items: center; gap: 9px; margin: 0 0 24px 40px; color: #57705d; font-size: 12px; }
-.working-pulse { width: 8px; height: 8px; border-radius: 50%; background: #3c9b65; animation: pulse 1.2s ease-in-out infinite; }
+.working { display: flex; align-items: flex-start; gap: 10px; margin: 0 0 24px 40px; color: #57705d; font-size: 12px; }
+.working-pulse { width: 8px; height: 8px; flex: none; margin-top: 5px; border-radius: 50%; background: #3c9b65; animation: pulse 1.2s ease-in-out infinite; }
+.working-copy { display: flex; flex-direction: column; gap: 3px; line-height: 1.4; }
+.working-copy strong { color: #3f624a; font-weight: 650; }
+.working-copy span { color: #6b7b70; font-variant-numeric: tabular-nums; }
 @keyframes pulse { 50% { opacity: .35; transform: scale(.8); } }
 
 .composer-area { flex: none; width: min(100%, 860px); margin: 0 auto; padding: 11px 27px 15px; background: var(--canvas); }
