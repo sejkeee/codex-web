@@ -29,12 +29,21 @@ const itemText = item => item.text ?? item.content?.map(part => part.text || '')
 const threadTitle = thread => (thread.name || thread.preview || 'Новый чат').split('\n')[0]
 const projectName = path => path?.split('/').filter(Boolean).pop() || 'Без проекта'
 const timeLabel = seconds => seconds ? new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'short' }).format(new Date(seconds * 1000)) : ''
+const readStoredMap = key => {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) || '{}')
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+  } catch { return {} }
+}
+const drafts = readStoredMap('codex-web-drafts')
+const pendingSettings = readStoredMap('codex-web-pending-settings')
+const attachmentDrafts = new Map()
 
 const threads = ref([])
 const selected = ref('')
 const detail = ref(null)
 const models = ref([])
-const prompt = ref('')
+const prompt = ref(typeof drafts.new === 'string' ? drafts.new : '')
 const cwd = ref(localStorage.getItem('codex-web-cwd') || '')
 const model = ref(localStorage.getItem('codex-web-model') || '')
 const effort = ref(localStorage.getItem('codex-web-effort') || '')
@@ -63,10 +72,16 @@ const supportedEfforts = computed(() => currentModel.value?.supportedReasoningEf
 const imageSupported = computed(() => !currentModel.value?.inputModalities || currentModel.value.inputModalities.includes('image'))
 const canSend = computed(() => !!prompt.value.trim() || attachments.value.length > 0)
 const effortLabels = { low: 'Низкий', medium: 'Средний', high: 'Высокий', xhigh: 'Очень высокий', max: 'Максимальный', ultra: 'Ультра' }
+watch(prompt, value => {
+  const key = selected.value || 'new'
+  if (value) drafts[key] = value
+  else delete drafts[key]
+  localStorage.setItem('codex-web-drafts', JSON.stringify(drafts))
+}, { flush: 'sync' })
 watch(currentModel, () => {
-  if (effort.value && !supportedEfforts.value.includes(effort.value)) {
+  if (currentModel.value && effort.value && !supportedEfforts.value.includes(effort.value)) {
     effort.value = ''
-    localStorage.removeItem('codex-web-effort')
+    saveEffort()
   }
 })
 const savedItems = computed(() => (detail.value?.turns || []).flatMap(turn => turn.items || []))
@@ -118,34 +133,49 @@ async function refresh() {
   catch (cause) { showError(cause) }
 }
 async function openThread(id) {
-  selected.value = id
+  const summary = threads.value.find(thread => thread.id === id)
+  switchComposer(id, summary)
+  detail.value = summary ? { ...summary, turns: [] } : null
   live.value = []
   approvals.value = []
-  clearAttachments()
   writerConflict.value = false
   if (matchMedia('(max-width: 760px)').matches) sidebar.value = false
   try {
-    detail.value = (await rpc('thread/read', { threadId: id, includeTurns: true })).thread
+    const thread = (await rpc('thread/read', { threadId: id, includeTurns: true })).thread
+    if (selected.value !== id) return
+    detail.value = thread
     cwd.value = detail.value?.cwd || cwd.value
+    loadSettings(thread)
     scrollDown()
-  } catch (cause) { showError(cause) }
+  } catch (cause) { if (selected.value === id) showError(cause) }
 }
 function newChat() {
-  selected.value = ''
+  switchComposer('', null)
   detail.value = null
   live.value = []
   approvals.value = []
   busy.value = false
   currentTurn.value = ''
   writerConflict.value = false
-  prompt.value = ''
-  clearAttachments()
   if (matchMedia('(max-width: 760px)').matches) sidebar.value = false
   nextTick(() => composer.value?.focus())
+}
+function loadSettings(thread) {
+  const saved = selected.value ? pendingSettings[selected.value] : null
+  model.value = saved && Object.hasOwn(saved, 'model') ? saved.model : selected.value ? thread?.model || '' : localStorage.getItem('codex-web-model') || ''
+  effort.value = saved && Object.hasOwn(saved, 'effort') ? saved.effort : selected.value ? thread?.reasoningEffort || '' : localStorage.getItem('codex-web-effort') || ''
+}
+function switchComposer(id, thread) {
+  attachmentDrafts.set(selected.value || 'new', attachments.value)
+  selected.value = id
+  prompt.value = typeof drafts[id || 'new'] === 'string' ? drafts[id || 'new'] : ''
+  attachments.value = attachmentDrafts.get(id || 'new') || []
+  loadSettings(thread)
 }
 function clearAttachments() {
   for (const attachment of attachments.value) URL.revokeObjectURL(attachment.preview)
   attachments.value = []
+  attachmentDrafts.delete(selected.value || 'new')
 }
 function removeAttachment(id) {
   const attachment = attachments.value.find(item => item.id === id)
@@ -184,6 +214,7 @@ async function send() {
     if (!id) {
       const result = await rpc('thread/start', { cwd: cwd.value || undefined, model: model.value || undefined })
       id = result.thread.id
+      attachmentDrafts.delete('new')
       selected.value = id
       detail.value = { ...result.thread, turns: [] }
       ownedThreads.add(id)
@@ -204,6 +235,8 @@ async function send() {
       model: model.value || undefined,
       effort: effort.value || undefined,
     })
+    delete pendingSettings[id]
+    localStorage.setItem('codex-web-pending-settings', JSON.stringify(pendingSettings))
     clearAttachments()
     currentTurn.value = result.turn?.id
     status.value = 'Codex работает'
@@ -220,10 +253,24 @@ async function forkAndSend() {
   if (!selected.value || !canSend.value || busy.value) return
   busy.value = true
   try {
+    const sourceId = selected.value
+    const draft = prompt.value
+    const images = attachments.value
+    const selectedModel = model.value
+    const selectedEffort = effort.value
     const result = await rpc('thread/fork', { threadId: selected.value })
     const id = result.thread.id
     ownedThreads.add(id)
-    selected.value = id
+    switchComposer(id, result.thread)
+    prompt.value = draft
+    attachments.value = images
+    model.value = selectedModel
+    effort.value = selectedEffort
+    saveModel()
+    saveEffort()
+    delete drafts[sourceId]
+    attachmentDrafts.delete(sourceId)
+    localStorage.setItem('codex-web-drafts', JSON.stringify(drafts))
     detail.value = (await rpc('thread/read', { threadId: id, includeTurns: true })).thread
     live.value = []
     writerConflict.value = false
@@ -319,8 +366,16 @@ function keydown(event) {
   if (event.key === 'Escape' && matchMedia('(max-width: 760px)').matches) sidebar.value = false
 }
 const saveCwd = () => localStorage.setItem('codex-web-cwd', cwd.value)
-const saveModel = () => localStorage.setItem('codex-web-model', model.value)
-const saveEffort = () => localStorage.setItem('codex-web-effort', effort.value)
+const saveModel = () => {
+  if (!selected.value) { localStorage.setItem('codex-web-model', model.value); return }
+  pendingSettings[selected.value] = { ...pendingSettings[selected.value], model: model.value }
+  localStorage.setItem('codex-web-pending-settings', JSON.stringify(pendingSettings))
+}
+const saveEffort = () => {
+  if (!selected.value) { localStorage.setItem('codex-web-effort', effort.value); return }
+  pendingSettings[selected.value] = { ...pendingSettings[selected.value], effort: effort.value }
+  localStorage.setItem('codex-web-pending-settings', JSON.stringify(pendingSettings))
+}
 const itemLabel = item => ({ reasoning: 'Размышление', commandExecution: 'Команда', fileChange: 'Изменения файлов', webSearch: 'Поиск', mcpToolCall: 'Инструмент' })[item.type] || 'Действие'
 const activitySummary = item => item.command || item.title || item.path || item.query || (item.tool && `${item.server} / ${item.tool}`) || itemLabel(item)
 const activityOutput = item => {
@@ -341,7 +396,7 @@ onMounted(async () => {
   await refresh()
   try { models.value = (await rpc('model/list')).data || [] } catch { /* Optional model list. */ }
 })
-onUnmounted(() => { events?.close(); clearAttachments(); clearTimeout(errorTimer); clearTimeout(archiveTimer); window.removeEventListener('keydown', keydown); breakpoint.removeEventListener('change', onBreakpoint) })
+onUnmounted(() => { events?.close(); for (const images of attachmentDrafts.values()) for (const image of images) URL.revokeObjectURL(image.preview); clearAttachments(); clearTimeout(errorTimer); clearTimeout(archiveTimer); window.removeEventListener('keydown', keydown); breakpoint.removeEventListener('change', onBreakpoint) })
 </script>
 
 <template>
