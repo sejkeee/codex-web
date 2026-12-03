@@ -4,7 +4,7 @@ import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import {
   Archive, ArrowUp, Check, ChevronDown, CircleAlert, Command, Folder,
-  LoaderCircle, Menu, MessageSquare, PanelLeftClose, Paperclip, Plus, RefreshCw, Search, Shield, Square,
+  Gauge, LoaderCircle, Menu, MessageSquare, PanelLeftClose, Paperclip, Plus, RefreshCw, Search, Shield, Square,
   Terminal, X,
 } from '@lucide/vue'
 
@@ -84,8 +84,13 @@ let resizeStart
 const ownedThreads = new Set()
 const activeTurns = new Map()
 const progressByThread = reactive(new Map())
+const rateLimits = ref(null)
+const rateLimitsError = ref(false)
 const now = ref(Date.now())
 let clockTimer
+let rateLimitsTimer
+let rateLimitsRefreshTimer
+let rateLimitsRequest
 
 const active = computed(() => threads.value.find(thread => thread.id === selected.value) || detail.value)
 const currentModel = computed(() => models.value.find(entry => entry.id === (model.value || active.value?.model)) || models.value.find(entry => entry.isDefault))
@@ -95,6 +100,36 @@ const canSend = computed(() => !!prompt.value.trim() || attachments.value.length
 const workingProgress = computed(() => progressByThread.get(selected.value || 'new'))
 const workingSeconds = computed(() => Math.max(0, Math.floor((now.value - (workingProgress.value?.startedAt || now.value)) / 1000)))
 const quietSeconds = computed(() => Math.max(0, Math.floor((now.value - (workingProgress.value?.lastEventAt || now.value)) / 1000)))
+const weeklyLimits = computed(() => {
+  const buckets = rateLimits.value?.rateLimitsByLimitId
+  const entries = buckets && Object.keys(buckets).length
+    ? Object.entries(buckets)
+    : [['codex', rateLimits.value?.rateLimits]]
+  return entries.flatMap(([id, snapshot]) => [snapshot?.primary, snapshot?.secondary]
+    .map((window, index) => ({ window, index }))
+    .filter(({ window }) => window?.windowDurationMins === 7 * 24 * 60 && Number.isFinite(window.usedPercent))
+    .map(({ window, index }) => ({
+      id: `${id}-${index}`,
+      name: snapshot?.limitName || (id === 'codex' ? 'Codex' : id),
+      remaining: Math.max(0, Math.min(100, 100 - window.usedPercent)),
+      resetsAt: window.resetsAt,
+    })))
+})
+const resetLabel = seconds => Number.isFinite(seconds)
+  ? new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date(seconds * 1000))
+  : ''
+async function refreshRateLimits() {
+  if (rateLimitsRequest) return rateLimitsRequest
+  rateLimitsRequest = rpc('account/rateLimits/read')
+    .then(snapshot => { rateLimits.value = snapshot; rateLimitsError.value = false })
+    .catch(() => { rateLimits.value = null; rateLimitsError.value = true })
+    .finally(() => { rateLimitsRequest = null })
+  return rateLimitsRequest
+}
+function scheduleRateLimitsRefresh() {
+  clearTimeout(rateLimitsRefreshTimer)
+  rateLimitsRefreshTimer = setTimeout(refreshRateLimits, 300)
+}
 const durationLabel = seconds => {
   const hours = Math.floor(seconds / 3600)
   const minutes = Math.floor(seconds / 60) % 60
@@ -470,6 +505,7 @@ function onEvent(event) {
   let message
   try { message = JSON.parse(event.data) } catch { return }
   const params = message.params || {}
+  if (message.method === 'account/rateLimits/updated' || message.method === 'account/updated') scheduleRateLimitsRefresh()
   if (message.method === 'bridge/disconnected') { status.value = 'Нет связи с Codex'; busy.value = false; currentTurn.value = ''; activeTurns.clear(); progressByThread.clear(); ownedThreads.clear(); return }
   if (message.method === 'turn/started' && params.threadId && params.turn?.id) { activeTurns.set(params.threadId, params.turn.id); beginWork(params.threadId, params.turn.startedAt) }
   if (message.method === 'turn/completed' && params.threadId) { activeTurns.delete(params.threadId); progressByThread.delete(params.threadId) }
@@ -559,15 +595,17 @@ function connectEvents(threadId) {
 }
 onMounted(async () => {
   clockTimer = setInterval(() => { now.value = Date.now() }, 1000)
+  rateLimitsTimer = setInterval(refreshRateLimits, 60_000)
   window.addEventListener('keydown', keydown)
   breakpoint.addEventListener('change', onBreakpoint)
+  refreshRateLimits()
   await refresh()
   const remembered = sessionStorage.getItem('codex-web-selected-thread')
   if (remembered) await openThread(remembered)
   else connectEvents('')
   try { models.value = (await rpc('model/list')).data || [] } catch { /* Optional model list. */ }
 })
-onUnmounted(() => { events?.close(); clearInterval(clockTimer); for (const images of attachmentDrafts.values()) for (const image of images) URL.revokeObjectURL(image.preview); clearAttachments(); clearTimeout(errorTimer); clearTimeout(archiveTimer); window.removeEventListener('keydown', keydown); breakpoint.removeEventListener('change', onBreakpoint) })
+onUnmounted(() => { events?.close(); clearInterval(clockTimer); clearInterval(rateLimitsTimer); clearTimeout(rateLimitsRefreshTimer); for (const images of attachmentDrafts.values()) for (const image of images) URL.revokeObjectURL(image.preview); clearAttachments(); clearTimeout(errorTimer); clearTimeout(archiveTimer); window.removeEventListener('keydown', keydown); breakpoint.removeEventListener('change', onBreakpoint) })
 </script>
 
 <template>
@@ -588,6 +626,15 @@ onUnmounted(() => { events?.close(); clearInterval(clockTimer); for (const image
         </div>
         <div v-if="!groups.length" class="thread-empty">{{ query ? 'Ничего не найдено' : 'Здесь появятся ваши чаты' }}</div>
       </nav>
+      <div class="weekly-limits" aria-label="Остаток недельных лимитов">
+        <div class="weekly-limits-heading"><Gauge :size="15" /><span>Недельные лимиты</span><button class="small-icon" type="button" title="Обновить лимиты" aria-label="Обновить лимиты" @click="refreshRateLimits"><RefreshCw :size="14" /></button></div>
+        <div v-for="limit in weeklyLimits" :key="limit.id" class="weekly-limit">
+          <div class="weekly-limit-row"><span>{{ limit.name }}</span><strong>{{ limit.remaining }}% осталось</strong></div>
+          <div class="weekly-limit-track" role="meter" :aria-label="`${limit.name}: остаток недельного лимита`" :aria-valuenow="limit.remaining" aria-valuemin="0" aria-valuemax="100"><span :style="{ width: `${limit.remaining}%` }"></span></div>
+          <div v-if="resetLabel(limit.resetsAt)" class="weekly-limit-reset">Сброс {{ resetLabel(limit.resetsAt) }}</div>
+        </div>
+        <div v-if="!weeklyLimits.length" class="weekly-limit-empty">{{ rateLimitsError ? 'Не удалось получить лимиты' : rateLimits ? 'Недельные лимиты недоступны' : 'Загружаем лимиты…' }}</div>
+      </div>
       <div class="sidebar-bottom"><span class="connection-dot" :class="{ inactive: status !== 'Подключено' && status !== 'Готово' }"></span><span>{{ status }}</span><button class="small-icon" type="button" title="Обновить список чатов" aria-label="Обновить список чатов" @click="refresh"><RefreshCw :size="15" /></button></div>
     </aside>
 
@@ -596,6 +643,7 @@ onUnmounted(() => { events?.close(); clearInterval(clockTimer); for (const image
         <button class="icon-button menu-button" type="button" :aria-label="sidebar ? 'Скрыть навигацию' : 'Показать навигацию'" @click="sidebar = !sidebar"><PanelLeftClose v-if="sidebar" :size="19" /><Menu v-else :size="19" /></button>
         <div class="topbar-title"><span v-if="selected" class="topbar-project" :title="active?.cwd">{{ projectName(active?.cwd) }}</span><label v-else class="topbar-project-control" title="Абсолютный путь к папке проекта"><Folder :size="15" /><input v-model="cwd" aria-label="Папка проекта" placeholder="Папка проекта" @change="saveCwd"></label><span class="topbar-separator">/</span><strong>{{ active ? threadTitle(active) : 'Новый чат' }}</strong></div>
         <button v-if="selected" class="text-action" type="button" @click="archive"><Archive :size="16" /><span>Архивировать</span></button>
+        <span v-if="weeklyLimits.length" class="topbar-limit" :title="`Недельный лимит ${weeklyLimits[0].name}${resetLabel(weeklyLimits[0].resetsAt) ? ` · Сброс ${resetLabel(weeklyLimits[0].resetsAt)}` : ''}`" :aria-label="`Недельный лимит ${weeklyLimits[0].name}: ${weeklyLimits[0].remaining}% осталось`"><Gauge :size="14" /><span>{{ weeklyLimits[0].remaining }}% осталось</span><span v-if="weeklyLimits.length > 1">+{{ weeklyLimits.length - 1 }}</span></span>
         <span class="local-badge"><span class="connection-dot"></span> На этом Mac</span>
       </header>
       <div v-if="error" class="error-banner" role="alert"><CircleAlert :size="18" /><span>{{ error }}</span><button type="button" aria-label="Закрыть сообщение об ошибке" @click="error = ''"><X :size="16" /></button></div>
